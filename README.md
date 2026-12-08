@@ -147,3 +147,13 @@ npx tsc --noEmit && npm run build
 ## 📄 License & Attribution
 
 Copyright © 2026 **OutGlobal / Eskom Management Platform**. All rights reserved. Connected to [Lovable.dev](https://lovable.dev).
+
+### AI-assisted contributions
+
+[ChatGPT (OpenAI)](https://chatgpt.com/) assisted OutGlobal with engineering, testing and documentation for ENERA. OutGlobal maintains the repository and owns release decisions.
+
+- [Invoice review and extraction provenance](https://github.com/OutGlobal/eskom-invoice-reconciler/pull/52)
+- [Invoice persistence and tenant lineage](https://github.com/OutGlobal/eskom-invoice-reconciler/pull/51)
+- [Multi-commodity reconciliation and organisation-scoped drafts](https://github.com/OutGlobal/eskom-invoice-reconciler/commit/dff4ca279a4939da0260ae2df97649c03655fe09)
+
+The [trading foundation](https://github.com/OutGlobal/eskom-invoice-reconciler/tree/feature/enera-trading-intelligence-foundation) and [trading interface prototype](https://github.com/OutGlobal/eskom-invoice-reconciler/tree/feature/trading-premium-landing) are available on their feature branches.
