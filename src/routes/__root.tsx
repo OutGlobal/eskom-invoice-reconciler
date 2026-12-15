@@ -19,6 +19,7 @@ import { reportLovableError } from "../lib/lovable-error-reporting";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { AppSidebar } from "@/components/app-sidebar";
 import { AuthGate, SignOutButton } from "@/components/AuthGate";
+import { isPublicAppPath } from "@/lib/publicAppPaths";
 import { AiCopilotModal } from "@/components/AiCopilotModal";
 import { Sparkles } from "lucide-react";
 import { RealtimeRefreshManager } from "@/domain/realtime/realtimeRefreshManager";
@@ -179,8 +180,7 @@ function RootComponent() {
   }, [pathname]);
 
 
-  // Dedicated public routes: Landing page and Login
-  const isPublicPage = pathname === "/" || pathname === "/login" || pathname === "/reset-password";
+  const isPublicPage = isPublicAppPath(pathname);
 
   return (
     <QueryClientProvider client={queryClient}>

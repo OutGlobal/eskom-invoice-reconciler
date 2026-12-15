@@ -1,3 +1,5 @@
+import { useWorkspaceReconciliation, hydrateWorkspaceTariffs } from "@/domain/reconciliation/useWorkspaceReconciliation";
+import { LocalWorkspaceStore } from "@/lib/localWorkspaceStore";
 import { useEffect, useMemo, useRef } from "react";
 import {
   ResponsiveContainer,
@@ -42,100 +44,41 @@ import { PersistentDocumentIntelligenceService } from "@/domain/intelligence/per
  * In production, telemetry & invoices are populated exclusively via persistent storage / database queries.
  * Stage 16: Automatically restores document intelligence processing state on page refresh or login.
  */
+let restoreWorkspace: Promise<void> | undefined;
 export function useBootstrapMeter() {
   if (typeof window === "undefined") return;
   useEffect(() => {
-    PersistentDocumentIntelligenceService.rehydrateOnSessionStart().catch((err) => {
-      console.warn("Bootstrap meter persistent rehydration notice:", err);
-    });
+    if (!restoreWorkspace) restoreWorkspace = (async () => {
+      const initial = useApp.getState();
+      const dataset = await LocalWorkspaceStore.loadDataset();
+      const current = useApp.getState();
+      if (dataset && current.invoice === initial.invoice && current.rows === initial.rows) {
+        if (!current.invoice && dataset.invoice) current.setInvoice(dataset.invoice);
+        if (!current.rows.length && dataset.rows.length) current.setRows(dataset.rows);
+      } else if (!dataset && !current.invoice && !current.rows.length) {
+        await PersistentDocumentIntelligenceService.rehydrateOnSessionStart();
+      }
+      await hydrateWorkspaceTariffs();
+    })().catch((error) => { console.warn("Workspace restore failed:", error); restoreWorkspace = undefined; });
   }, []);
 }
 
-
-/** Returns filtered rows + derived totals/charges based on billing period. */
+/** Shared meter allocation and pricing, never billed figures substituted for measured results. */
 export function useDerived() {
-  const rows = useApp((s) => s.rows);
-  const bs = useApp((s) => s.billingStart);
-  const be = useApp((s) => s.billingEnd);
-  const nmd = useApp((s) => s.customer.nmd);
-  const invoice = useApp((s) => s.invoice);
-  const tariff = useApp((s) => s.tariff);
-
-  const filtered = useMemo(() => {
-    if (!rows.length) return [];
-    if (!bs || !be) return rows;
-    const s = new Date(bs + "T00:00:00Z").getTime();
-    const e = new Date(be + "T23:59:59Z").getTime();
-    const res = rows.filter((r) => {
-      const t = r.ts.getTime();
-      return t >= s && t <= e;
-    });
-    return res.length > 0 ? res : rows;
-  }, [rows, bs, be]);
-
-  const totals = useMemo(() => {
-    if (filtered.length > 0) {
-      return computeTotals(filtered, nmd);
-    }
-    // Real invoice data if available, otherwise zero
-    const peakKWh = invoice?.peakKWh ?? invoice?.normalizedJson?.consumption?.peakKwh ?? 0;
-    const standardKWh =
-      invoice?.standardKWh ?? invoice?.normalizedJson?.consumption?.standardKwh ?? 0;
-    const offPeakKWh = invoice?.offPeakKWh ?? invoice?.normalizedJson?.consumption?.offPeakKwh ?? 0;
-    const totalKWh =
-      invoice?.totalKWh ??
-      invoice?.normalizedJson?.consumption?.totalKwh ??
-      peakKWh + standardKWh + offPeakKWh;
-    const maxDemandKVA =
-      invoice?.simMaxDemand ??
-      invoice?.maxDemandKVA ??
-      invoice?.normalizedJson?.consumption?.peakDemand ??
-      0;
-    const PF = invoice?.extraction?.fields?.powerFactor?.value
-      ? Number(invoice.extraction.fields.powerFactor.value)
-      : 1;
-    const parsedDemandDate = invoice?.billingDate ? new Date(invoice.billingDate) : null;
-    const maxDemandAt =
-      parsedDemandDate && !Number.isNaN(parsedDemandDate.getTime()) ? parsedDemandDate : null;
-    const exceedanceKVA = Math.max(0, maxDemandKVA - nmd);
-
-    return {
-      peakKWh,
-      standardKWh,
-      offPeakKWh,
-      totalKWh,
-      peakKVAh: peakKWh / PF,
-      standardKVAh: standardKWh / PF,
-      offPeakKVAh: offPeakKWh / PF,
-      totalKVAh: totalKWh / PF,
-      maxDemandKVA,
-      maxDemandAt,
-      nmdExceedances:
-        exceedanceKVA > 0 && maxDemandAt
-          ? [
-              {
-                ts: maxDemandAt,
-                kVA: maxDemandKVA,
-                nmd,
-                exceedanceKVA,
-                penaltyR: 0,
-                tou: "standard" as const,
-              },
-            ]
-          : [],
-    };
-  }, [filtered, invoice, nmd]);
-
-  const charges = useMemo(
-    () => computeCharges(totals, nmd, filtered, tariff),
-    [totals, nmd, filtered, tariff],
-  );
-  const calculatedTotal = useMemo(
-    () => charges.find((c) => c.label === "Total Charges")?.amount ?? 0,
-    [charges],
-  );
-  return { rows: filtered, totals, charges, calculatedTotal };
+  const outcome = useWorkspaceReconciliation();
+  const totals = outcome.totals ?? EMPTY_WORKSPACE_TOTALS;
+  return {
+    rows: outcome.rows ?? EMPTY_WORKSPACE_ROWS,
+    totals,
+    charges: outcome.charges ?? EMPTY_WORKSPACE_CHARGES,
+    calculatedTotal: outcome.payload?.calculated_total_zar.toNumber() ?? 0,
+    outcome,
+  };
 }
+
+const EMPTY_WORKSPACE_TOTALS = computeTotals([]);
+const EMPTY_WORKSPACE_ROWS: Measurement[] = [];
+const EMPTY_WORKSPACE_CHARGES: Charge[] = [];
 
 export function Panel({
   title,

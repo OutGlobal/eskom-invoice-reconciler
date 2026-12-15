@@ -1,3 +1,6 @@
+import { TariffStorageService } from "../tariff/tariffStorageService";
+import { runAutomaticReconciliation } from "../reconciliation/autoReconciliationRunner";
+import { toMeasurement } from "../reconciliation/workspaceMeterRows";
 /**
  * Stage 16 — Server-Side Background Processing Job Engine
  * Eskom Bill Balancer Platform
@@ -636,14 +639,14 @@ export class ProcessingJobEngine {
     const canonicalTelemetry = rawTelemetryRecords.map((record) => {
       if (record.timestamp_utc && record.active_energy_kwh != null) {
         return EnergyDataNormalizationEngine.fromCanonicalTelemetryRecord(
-          { ...record, meter_id: assignedMeterId },
+          { ...record, meter_id: resolution?.resolvedMeterId || record.meter_id || assignedMeterId },
           "SITE-DEFAULT",
         );
       }
 
       return EnergyDataNormalizationEngine.normalizeInterval({
         timestamp: record.timestamp_utc ?? record.timestamp ?? record.ts,
-        meter_id: assignedMeterId,
+        meter_id: resolution?.resolvedMeterId || record.meter_id || assignedMeterId,
         site_id: "SITE-DEFAULT",
         interval_minutes: record.interval_minutes ?? record.interval_duration_minutes,
         raw_active_power: record.raw_active_power ?? record.kW,
@@ -700,119 +703,44 @@ export class ProcessingJobEngine {
     if (!billingStart || !billingEnd) {
       throw new Error("The invoice is missing a billing period. Review the extracted dates.");
     }
-    const inPeriod = billingPeriodWindow(billingStart, billingEnd);
-    const billingTelemetry = canonicalTelemetry.filter((record) =>
-      inPeriod(Date.parse(record.timestamp_utc)),
-    );
-    if (!billingTelemetry.length) {
-      throw new Error("No interval measurements overlap the primary invoice billing period.");
-    }
-
-    let aggPeak = 0;
-    let aggStd = 0;
-    let aggOffPeak = 0;
-    let maxDemand = 0;
-    let aggReactive = 0;
-
-    for (const rec of billingTelemetry) {
-      aggPeak += rec.peak_kwh;
-      aggStd += rec.standard_kwh;
-      aggOffPeak += rec.off_peak_kwh;
-      aggReactive += rec.kvarh;
-      maxDemand = Math.max(maxDemand, rec.kva);
-    }
-
-    const calculatedTotalKwh = aggPeak + aggStd + aggOffPeak;
-
-    // Derive actual vector power factor from telemetry determinants
-    const pfRecord = PowerFactorEngine.calculatePowerFactor({
-      kWh: calculatedTotalKwh,
-      kVArh: aggReactive,
-    });
-    const derivedPf = pfRecord.calculated_pf;
-
-    // -------------------------------------------------------------
-    // STAGE 6: RECONCILIATION
-    // -------------------------------------------------------------
-    this.updateProgress(
-      jobId,
-      "RECONCILIATION",
-      85,
-      totalRecords,
-      totalRecords,
-      "Reconciling billed charges against calculated source determinants",
-    );
+    this.updateProgress(jobId, "RECONCILIATION", 85, totalRecords, totalRecords,
+      "Reconciling matched intervals against the approved tariff");
     await this.tick();
-
     if (this.isCancelled(jobId)) return;
-
-    // Read tariff from the correct field name on ExtractedInvoiceFields
-    const tariffCode = resolution?.confirmedTariffCode || extractedInvoice.tariff || "Megaflex";
-    const tariffVersion = tariffCode.toUpperCase().includes("MINIFLEX")
-      ? ESKOM_MINIFLEX_2025_2026
-      : ESKOM_MEGAFLEX_2025_2026;
-
-    // Helper: convert a nullable OCR number to a Decimal, defaulting to zero (Zero Fabrication Policy)
-    const toDecimal = (val: number | null | undefined): Decimal =>
-      new Decimal((val ?? 0).toString());
-
     const invoiceId = extractedInvoice.invoiceNumber || `INV-${Date.now()}`;
-
-    const reconInput: AuthoritativeReconciliationInput = {
-      tenant_id: orgId,
-      invoice_id: invoiceId,
-      invoice_number: invoiceId,
-      account_number: extractedInvoice.accountNumber || "UNKNOWN",
-      billing_start: billingStart,
-      billing_end: billingEnd,
-      tariff_version: tariffVersion,
-
-      // Billed Values — use real OCR extracted data; null fields → Decimal(0) per Zero Fabrication Policy
-      billed_peak_kwh: toDecimal(extractedInvoice.peakKwh),
-      billed_standard_kwh: toDecimal(extractedInvoice.standardKwh),
-      billed_off_peak_kwh: toDecimal(extractedInvoice.offPeakKwh),
-      billed_total_kwh: toDecimal(extractedInvoice.totalKwh),
-      // kva is the correct field name on ExtractedInvoiceFields for maximum demand
-      billed_maximum_demand_kva: toDecimal(extractedInvoice.kva),
-      // ratcheted demand is not separately extracted — use kva as the closest proxy
-      billed_ratcheted_demand_kva: toDecimal(extractedInvoice.kva),
-      // kvarh is the correct field name on ExtractedInvoiceFields for reactive energy
-      billed_reactive_energy_kvarh: toDecimal(extractedInvoice.kvarh),
-      billed_energy_charges_zar: toDecimal(extractedInvoice.energyCharges),
-      billed_demand_charges_zar: toDecimal(extractedInvoice.demandCharges),
-      billed_network_charges_zar: toDecimal(extractedInvoice.networkCharges),
-      billed_service_charges_zar: toDecimal(extractedInvoice.serviceCharges),
-      billed_ancillary_charges_zar: toDecimal(extractedInvoice.ancillaryCharges),
-      billed_vat_zar: toDecimal(extractedInvoice.vat),
-      billed_total_invoice_zar: new Decimal((extractedInvoice.totalInvoice ?? 0).toString()),
-
-      // Calculated Telemetry from Normalized Summary
-      calc_peak_kwh: new Decimal(aggPeak.toString()),
-      calc_standard_kwh: new Decimal(aggStd.toString()),
-      calc_off_peak_kwh: new Decimal(aggOffPeak.toString()),
-      calc_total_kwh: new Decimal(calculatedTotalKwh.toString()),
-      calc_maximum_demand_kva: new Decimal(maxDemand.toString()),
-      calc_reactive_energy_kvarh: new Decimal(aggReactive.toString()),
-      calc_power_factor: derivedPf,
+    // Match the workspace flow: retain the original identity unless the review supplied an explicit resolution.
+    const tariffCode = resolution?.confirmedTariffCode || extractedInvoice.tariffName || extractedInvoice.tariff;
+    const reviewInvoice = {
+      invoiceNumber: invoiceId,
+      accountNumber: extractedInvoice.accountNumber || "",
+      meterNumber: resolution?.resolvedMeterId || extractedInvoice.meterNumber || extractedInvoice.meterSerial || "",
+      tariffName: resolution?.confirmedTariffCode || extractedInvoice.tariffName || extractedInvoice.tariff,
+      voltage: extractedInvoice.voltage,
+      nmd: extractedInvoice.notifiedMaximumDemand,
+      billingPeriodStart: billingStart,
+      billingPeriodEnd: billingEnd,
+      peakKWh: extractedInvoice.peakKwh,
+      standardKWh: extractedInvoice.standardKwh,
+      offPeakKWh: extractedInvoice.offPeakKwh,
+      totalKWh: extractedInvoice.totalKwh,
+      maxDemandKVA: extractedInvoice.billedMaximumDemand ?? extractedInvoice.maximumDemandKva ?? extractedInvoice.kva,
+      reactiveTotal: extractedInvoice.kvarh,
+      energyCharges: extractedInvoice.energyCharges,
+      networkDemandCharge: extractedInvoice.demandCharges,
+      transmissionNetworkCharge: extractedInvoice.networkCharges,
+      serviceCharge: extractedInvoice.serviceCharges,
+      ancillary: extractedInvoice.ancillaryCharges,
+      vat: extractedInvoice.vat,
+      totalInclVat: extractedInvoice.totalInvoice,
     };
-
-    // Log RECONCILIATION_STARTED into the immutable audit ledger
-    try {
-      void AuditLedgerService.logEvent(
-        "RECONCILIATION_STARTED",
-        "reconciliation_run",
-        jobId,
-        { jobId, invoiceId, orgId, billingStart, billingEnd, tariffCode },
-        userId,
-      );
-    } catch {
-      /* non-blocking */
-    }
-
-    const reconciliationPayload = DeterministicReconciliationEngine.reconcile(reconInput);
+    await TariffStorageService.hydrateFromLocal();
+    const outcome = runAutomaticReconciliation(reviewInvoice, canonicalTelemetry.map(toMeasurement));
+    const reconciliationPayload = outcome.payload ? {
+      ...outcome.payload, tenant_id: orgId, organisation_id: orgId, run_id: jobId,
+    } : undefined;
 
     // --- PERSIST reconciliation result to reconciliation_results table ---
-    if (isSupabaseConfigured) {
+    if (isSupabaseConfigured && outcome.settlementReady && reconciliationPayload) {
       try {
         // Use the typed variance_total_zar field from AuthoritativeReconciliationPayload
         const totalVariance = Number((reconciliationPayload as any).variance_total_zar ?? 0);
@@ -824,7 +752,7 @@ export class ProcessingJobEngine {
             billing_period_start: billingStart,
             billing_period_end: billingEnd,
             total_invoiced: Number(extractedInvoice.totalInvoice ?? 0),
-            total_reconciled: Number(extractedInvoice.totalInvoice ?? 0) - totalVariance,
+            total_reconciled: reconciliationPayload.calculated_total_zar.toNumber(),
             total_variance: totalVariance,
             status: Math.abs(totalVariance) < 0.01 ? "MATCHED" : "DISCREPANCY",
             result_payload: reconciliationPayload,
@@ -839,7 +767,7 @@ export class ProcessingJobEngine {
 
     // Log RECONCILIATION_COMPLETED into the immutable audit ledger
     try {
-      void AuditLedgerService.logEvent(
+      if (outcome.settlementReady && reconciliationPayload) void AuditLedgerService.logEvent(
         "RECONCILIATION_COMPLETED",
         "reconciliation_run",
         jobId,
@@ -870,11 +798,11 @@ export class ProcessingJobEngine {
 
     if (this.isCancelled(jobId)) return;
 
-    const diagnosticReport = DeterministicDiagnosticsEngine.diagnose({
+    const diagnosticReport = reconciliationPayload ? DeterministicDiagnosticsEngine.diagnose({
       reconciliationRun: reconciliationPayload,
       telemetryRecords: rawTelemetryRecords,
       extractedInvoice,
-    });
+    }) : undefined;
 
     // -------------------------------------------------------------
     // STAGE 8: REPORT_GENERATION & COMPLETE
@@ -938,14 +866,14 @@ export class ProcessingJobEngine {
     job.progressPercentage = 100;
     job.recordsProcessed = totalRecords;
     job.totalRecords = totalRecords;
-    job.stageMessage = "Processing completed successfully on server";
+    job.stageMessage = outcome.message;
     job.completedAt = new Date().toISOString();
     job.updatedAt = new Date().toISOString();
 
     job.resultPayload = {
       reconciliation: reconciliationPayload,
       diagnostics: diagnosticReport,
-      invoiceDeterminants: extractedInvoice,
+      invoiceDeterminants: { ...extractedInvoice, ...reviewInvoice },
       telemetrySummary: {
         recordsCount: totalRecords,
         meterCount: telemetrySummary.detectedMeterIds.length,
@@ -965,14 +893,14 @@ export class ProcessingJobEngine {
       100,
       totalRecords,
       totalRecords,
-      "Processing completed successfully on server",
+      outcome.message,
     );
 
     this.persistJobAsync(job);
 
     // --- PERSIST run snapshot for reproducibility and audit trail ---
     try {
-      void AuditLedgerService.saveRunSnapshot({
+      if (outcome.settlementReady) void AuditLedgerService.saveRunSnapshot({
         run_id: jobId,
         user_id: userId === "system" ? undefined : userId,
         organisation_id: orgId,
@@ -983,9 +911,9 @@ export class ProcessingJobEngine {
         source_file_hashes: [`hash-invoice-${jobId}`, `hash-meter-${jobId}`],
         invoice_id: extractedInvoice.invoiceNumber || undefined,
         meter_id: extractedInvoice.meterNumber || undefined,
-        tariff_version_id: tariffCode,
-        tariff_snapshot: { code: tariffCode, version: "2025-2026" },
-        calendar_version: "ESKOM-TOU-2025",
+        tariff_version_id: reconciliationPayload?.tariff_version_id ?? tariffCode,
+        tariff_snapshot: { code: tariffCode, version: reconciliationPayload?.tariff_version_id ?? "unverified" },
+        calendar_version: reconciliationPayload?.calendar_version_id || "unverified",
         parser_version: "v4.0.0",
         calculation_engine_version: "v4.0.0",
         application_version: "v4.0.0",

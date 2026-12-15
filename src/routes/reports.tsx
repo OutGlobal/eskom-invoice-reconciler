@@ -57,8 +57,9 @@ export const Route = createFileRoute("/reports")({
 
 function ReportsPage() {
   useBootstrapMeter();
-  const { totals, charges, calculatedTotal } = useDerived();
-  const invoiceTotal = useApp((s) => s.invoiceTotal);
+  const { totals, charges, calculatedTotal, outcome } = useDerived();
+  const storedInvoiceTotal = useApp((s) => s.invoiceTotal);
+  const invoiceTotal = outcome.payload?.billed_total_zar.toNumber() ?? storedInvoiceTotal;
   const invoice = useApp((s) => s.invoice);
   const invoiceLines = useApp((s) => s.invoiceLines);
   const invoiceItems = useApp((s) => s.invoiceItems);
@@ -70,12 +71,12 @@ function ReportsPage() {
   const invoicesToCompare =
     batchInvoices && batchInvoices.length > 0 ? batchInvoices : invoice ? [invoice] : [];
 
-  const reconRows = buildStandardReconciliationTable(
+  const reconRows = outcome.payload ? buildStandardReconciliationTable(
     invoiceLines,
     charges,
     invoice?.vat ?? undefined,
-    invoice?.invoiceTotal || invoiceTotal,
-  );
+    invoiceTotal,
+  ) : [];
   const exportRows = reconRows.map((r) => ({
     charge: r.charge,
     calculated: r.calculated,
@@ -134,11 +135,11 @@ function ReportsPage() {
     timeline,
   };
 
-  const hasData = exportRows.length > 0 || timeline.length > 0;
+  const hasData = Boolean(outcome.settlementReady);
 
   const handleExportExcel = () => {
     if (!hasData) {
-      toast.error("Upload an invoice and meter data before generating reports");
+      toast.error(outcome.message);
       return;
     }
     downloadDetailedWorkbook(reportInput);
@@ -147,7 +148,7 @@ function ReportsPage() {
 
   const handleExportPdf = () => {
     if (!hasData) {
-      toast.error("Upload an invoice and meter data before generating reports");
+      toast.error(outcome.message);
       return;
     }
     downloadDetailedPdfReport(reportInput);
@@ -155,6 +156,7 @@ function ReportsPage() {
   };
 
   const handleExportCsv = () => {
+    if (!hasData) { toast.error(outcome.message); return; }
     exportToCsv(invoice, exportRows);
     toast.success("CSV report downloaded");
   };
@@ -250,18 +252,20 @@ function ReportsPage() {
         </button>
       </div>
 
+      {!outcome.settlementReady && <p role="status" className="rounded border border-amber-400 p-3 text-sm">{outcome.message}</p>}
+
       <Panel
         title="Session Reconciliation Overview"
         subtitle="Key metrics for active invoice reconciliation session."
       >
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-          <MetricCard label="Calculated Total" value={ZAR(calculatedTotal)} accent />
+          <MetricCard label="Calculated Total" value={outcome.payload ? ZAR(calculatedTotal) : "—"} accent />
           <MetricCard
             label="Eskom Invoice Total"
             value={invoiceTotal ? ZAR(invoiceTotal) : "Awaiting invoice"}
           />
-          <MetricCard label="Variance Amount" value={invoiceTotal ? ZAR(diff) : "—"} />
-          <MetricCard label="% Error" value={invoiceTotal ? `${pctErr.toFixed(2)}%` : "—"} />
+          <MetricCard label="Variance Amount" value={outcome.payload ? ZAR(diff) : "—"} />
+          <MetricCard label="% Error" value={outcome.payload && invoiceTotal ? `${pctErr.toFixed(2)}%` : "—"} />
         </div>
       </Panel>
 

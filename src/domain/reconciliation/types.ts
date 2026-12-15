@@ -60,6 +60,7 @@ export interface DeterminantComparisonItem {
 export interface AuthoritativeReconciliationPayload {
   run_id: string;
   tenant_id: string;
+  organisation_id?: string | null;
   invoice_id: string;
   telemetry_batch_id: string;
   tariff_version_id: string;
@@ -77,6 +78,7 @@ export interface AuthoritativeReconciliationPayload {
   variance_total_zar: Decimal;
   variance_percentage: Decimal;
   determinant_comparisons: DeterminantComparisonItem[];
+  pricing?: import("../tariff/types").TariffCalculationResult;
 }
 
 export type DiscrepancyClassification =

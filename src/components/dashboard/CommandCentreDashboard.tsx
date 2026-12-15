@@ -1,3 +1,4 @@
+import { useBootstrapMeter } from "./parts";
 import { useEffect, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { format } from "date-fns";
@@ -39,15 +40,13 @@ import { MultiSiteHierarchySelector } from "@/components/dashboard/MultiSiteHier
 
 export function CommandCentreDashboard() {
   const navigate = useNavigate();
+  useBootstrapMeter();
 
   // Store context
   const invoice = useApp((s) => s.invoice);
-  const calculatedTotal = useDerived().calculatedTotal;
-  const totals = useDerived().totals;
-  const charges = useDerived().charges;
+  const { calculatedTotal, totals, charges, rows, outcome } = useDerived();
   const invoiceTotal = useApp((s) => s.invoiceTotal);
   const customer = useApp((s) => s.customer);
-  const rows = useApp((s) => s.rows);
   const batchInvoices = useApp((s) => s.batchInvoices);
   const validationIssues = useApp((s) => s.validation);
   const uploads = useApp((s) => s.uploads);
@@ -79,6 +78,7 @@ export function CommandCentreDashboard() {
         rows,
         batchInvoices,
         validationIssues,
+        workspaceSettlementReady: Boolean(outcome.settlementReady),
       });
       setDashboardData(data);
     } catch (err) {
@@ -136,6 +136,11 @@ export function CommandCentreDashboard() {
 
   return (
     <div className="space-y-6 pb-12">
+      {invoice && <div role="status" className="rounded border border-border p-3 text-sm">
+        <strong>Active invoice reconciliation</strong>
+        <p>{outcome.message}</p>
+        {outcome.payload && <p>Calculated: {ZAR(outcome.payload.calculated_total_zar.toNumber())} · Billed: {ZAR(outcome.payload.billed_total_zar.toNumber())}</p>}
+      </div>}
       {/* 1. Header & Live Freshness Controls */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-border pb-4">
         <div>

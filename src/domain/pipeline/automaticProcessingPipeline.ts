@@ -1,3 +1,5 @@
+import { runAutomaticReconciliation } from "../reconciliation/autoReconciliationRunner";
+import { toMeasurement } from "../reconciliation/workspaceMeterRows";
 /**
  * Authoritative Automatic Processing Pipeline Engine
  * Orchestrates the full 8-step user journey for dual-file intake:
@@ -6,27 +8,21 @@
  * Enforces safe stopping on ambiguity and strict non-invention of missing data.
  */
 
-import Decimal from "decimal.js-light";
 import { SecureIngestionGateway } from "../ingestion/secureIngestionGateway";
 import { AmbiguityDetector } from "./ambiguityDetector";
-import { DeterministicReconciliationEngine } from "../reconciliation/reconciliationEngine";
 import { DeterministicDiagnosticsEngine } from "../discrepancy/deterministicDiagnosticsEngine";
 import { EnergyDataNormalizationEngine } from "../telemetry/energyDataNormalizationEngine";
 import { TariffStorageService } from "../tariff/tariffStorageService";
-import { ALL_PRODUCTION_TARIFF_FIXTURES, ESKOM_MEGAFLEX_2025_2026 } from "../tariff/tariffFixtures";
 import { InvoiceStorageService } from "../invoice/invoiceStorageService";
 import { ReconciliationStorageService } from "../reconciliation/reconciliationStorageService";
-import { periodToInvoiceData } from "../reconciliation/autoReconciliationRunner";
 import type {
   AutomatedPipelineInput,
   AutomatedPipelineResult,
   AutomatedPipelineProgressCallback,
   AutomatedPipelineStage,
   AmbiguityReport,
-  MonthlyReconciliationDetail,
 } from "./types";
 import type { IngestionGatewayResult } from "../ingestion/types";
-import type { AuthoritativeReconciliationInput } from "../reconciliation/reconciliationEngine";
 import { ROLE_PERMISSIONS_MAP, type UserSecurityContext } from "../security/types";
 
 export class AutomaticProcessingPipeline {
@@ -231,115 +227,48 @@ export class AutomaticProcessingPipeline {
       // =========================================================================
       notify("RECONCILING", 85, "Reconciling billed determinants against interval source data");
 
-      // Build authoritative reconciliation inputs from extracted + normalized data
-      let tariffVersion = TariffStorageService.getVersionForDate(
-        input.overrideTariffCode || extractedInvoice.tariff || "",
-        extractedInvoice.billingStart,
-      );
-      if (!tariffVersion) {
-        const query = (input.overrideTariffCode || extractedInvoice.tariff || "")
-          .toLowerCase()
-          .trim();
-        const targetIso = extractedInvoice.billingStart || "2025-01-01";
-        if (query) {
-          tariffVersion =
-            ALL_PRODUCTION_TARIFF_FIXTURES.find((v) => {
-              const code = v.header.tariff_code.toLowerCase();
-              const name = v.header.tariff_name.toLowerCase();
-              const family = v.header.tariff_family.toLowerCase();
-              const matches =
-                code.includes(query) ||
-                name.includes(query) ||
-                family.includes(query) ||
-                query.includes(family);
-              if (!matches) return false;
-              const eff = v.header.effective_date;
-              const exp = v.header.expiry_date || "2099-12-31";
-              return targetIso >= eff && targetIso <= exp;
-            }) || null;
-          if (!tariffVersion) {
-            tariffVersion =
-              ALL_PRODUCTION_TARIFF_FIXTURES.find((v) => {
-                const code = v.header.tariff_code.toLowerCase();
-                const name = v.header.tariff_name.toLowerCase();
-                const family = v.header.tariff_family.toLowerCase();
-                return (
-                  code.includes(query) ||
-                  name.includes(query) ||
-                  family.includes(query) ||
-                  query.includes(family)
-                );
-              }) || null;
-          }
-        }
-        if (!tariffVersion) {
-          tariffVersion =
-            ALL_PRODUCTION_TARIFF_FIXTURES.find((v) => {
-              if (v.header.tariff_family !== "megaflex") return false;
-              const eff = v.header.effective_date;
-              const exp = v.header.expiry_date || "2099-12-31";
-              return targetIso >= eff && targetIso <= exp;
-            }) || ESKOM_MEGAFLEX_2025_2026;
-        }
-      }
-      if (!tariffVersion)
-        throw new Error("Upload an applicable tariff document before reconciliation.");
-
-      const reconInput: AuthoritativeReconciliationInput = {
-        tenant_id: tenantId,
-        invoice_id: extractedInvoice.accountNumber
-          ? `INV-${extractedInvoice.accountNumber}`
-          : `INV-${runId}`,
-        invoice_number: extractedInvoice.accountNumber
-          ? `INV-${extractedInvoice.accountNumber}`
-          : `INV-${runId}`,
-        account_number: extractedInvoice.accountNumber || "",
-        billing_start: extractedInvoice.billingStart,
-        billing_end: extractedInvoice.billingEnd,
-        tariff_version: tariffVersion,
-
-        // Billed Values
-        billed_peak_kwh: new Decimal(extractedInvoice.peakKwh?.toString() || "0"),
-        billed_standard_kwh: new Decimal(extractedInvoice.standardKwh?.toString() || "0"),
-        billed_off_peak_kwh: new Decimal(extractedInvoice.offPeakKwh?.toString() || "0"),
-        billed_total_kwh: new Decimal(extractedInvoice.totalKwh?.toString() || "0"),
-        billed_maximum_demand_kva: new Decimal(
-          extractedInvoice.billedMaximumDemand?.toString() || "0",
-        ),
-        billed_ratcheted_demand_kva: new Decimal(
-          extractedInvoice.billedMaximumDemand?.toString() || "0",
-        ),
-        billed_reactive_energy_kvarh: new Decimal(
-          (extractedInvoice as any).reactiveKvarh?.toString() ||
-            (extractedInvoice as any).kvarh?.toString() ||
-            "0",
-        ),
-        billed_energy_charges_zar: new Decimal(extractedInvoice.energyCharges?.toString() || "0"),
-        billed_demand_charges_zar: new Decimal(extractedInvoice.demandCharges?.toString() || "0"),
-        billed_network_charges_zar: new Decimal(extractedInvoice.networkCharges?.toString() || "0"),
-        billed_service_charges_zar: new Decimal(extractedInvoice.serviceCharges?.toString() || "0"),
-        billed_ancillary_charges_zar: new Decimal(
-          extractedInvoice.ancillaryCharges?.toString() || "0",
-        ),
-        billed_vat_zar: new Decimal(extractedInvoice.vat?.toString() || "0"),
-        billed_total_invoice_zar: new Decimal(extractedInvoice.totalInvoice?.toString() || "0"),
-
-        // Calculated Telemetry from Normalized Summary
-        calc_peak_kwh: new Decimal(normalizedSummary.peakKwh.toString()),
-        calc_standard_kwh: new Decimal(normalizedSummary.standardKwh.toString()),
-        calc_off_peak_kwh: new Decimal(normalizedSummary.offPeakKwh.toString()),
-        calc_total_kwh: new Decimal(normalizedSummary.totalKwh.toString()),
-        calc_maximum_demand_kva: new Decimal(normalizedSummary.maxDemandKva.toString()),
-        calc_reactive_energy_kvarh: new Decimal(normalizedSummary.totalKvarh.toString()),
-        calc_power_factor: new Decimal(normalizedSummary.averagePowerFactor.toString()),
+      const referenceInvoiceId = extractedInvoice.invoiceNumber || `INV-${extractedInvoice.accountNumber || runId}`;
+      const selectedMeter = input.overrideMeterId || extractedInvoice.meterNumber || "";
+      const selectedTariff = input.overrideTariffCode || extractedInvoice.tariff;
+      const reviewInvoice = {
+        invoiceNumber: referenceInvoiceId,
+        accountNumber: extractedInvoice.accountNumber,
+        meterNumber: selectedMeter,
+        tariffName: selectedTariff,
+        voltage: extractedInvoice.voltage,
+        nmd: extractedInvoice.notifiedMaximumDemand,
+        billingPeriodStart: extractedInvoice.billingStart,
+        billingPeriodEnd: extractedInvoice.billingEnd,
+        peakKWh: extractedInvoice.peakKwh,
+        standardKWh: extractedInvoice.standardKwh,
+        offPeakKWh: extractedInvoice.offPeakKwh,
+        totalKWh: extractedInvoice.totalKwh,
+        maxDemandKVA: extractedInvoice.billedMaximumDemand ?? extractedInvoice.kva,
+        reactiveTotal: extractedInvoice.kvarh,
+        energyCharges: extractedInvoice.energyCharges,
+        networkDemandCharge: extractedInvoice.demandCharges,
+        transmissionNetworkCharge: extractedInvoice.networkCharges,
+        serviceCharge: extractedInvoice.serviceCharges,
+        ancillary: extractedInvoice.ancillaryCharges,
+        vat: extractedInvoice.vat,
+        totalInclVat: extractedInvoice.totalInvoice,
+        requiresBilledInvoice: Boolean(extractedInvoice.monthlyPeriods?.length),
+        reconciliationReviewRequired: invoiceResult.batchJob.state === "REVIEW_REQUIRED",
       };
-
-      const reconPayload = DeterministicReconciliationEngine.reconcile(reconInput);
+      await TariffStorageService.hydrateFromLocal();
+      const outcome = runAutomaticReconciliation(reviewInvoice, canonicalIntervals.map(toMeasurement));
+      const reconPayload = outcome.payload ? { ...outcome.payload, tenant_id: tenantId, organisation_id: tenantId } : undefined;
+      if (!reconPayload) {
+        notify("COMPLETE", 100, outcome.message);
+        return { pipelineRunId: runId, status: "COMPLETED", currentStage: "COMPLETE",
+          invoiceIngestion: invoiceResult, meterIngestion: meterResult, extractedInvoice,
+          normalizedDeterminants: normalizedSummary, startedAt, completedAt: new Date().toISOString() };
+      }
 
       // Save primary invoice and reconciliation run into storage
       await InvoiceStorageService.saveInvoiceRecord({
-        id: reconInput.invoice_id,
-        invoiceNumber: reconInput.invoice_number,
+        id: referenceInvoiceId,
+        invoiceNumber: referenceInvoiceId,
         accountNumber: extractedInvoice.accountNumber,
         customerName: extractedInvoice.customerName,
         billingPeriod: extractedInvoice.billingPeriod,
@@ -362,7 +291,7 @@ export class AutomaticProcessingPipeline {
         permissions: ROLE_PERMISSIONS_MAP.ORGANISATION_ADMIN,
       };
 
-      await ReconciliationStorageService.saveRun(reconPayload, secContext);
+      if (outcome.settlementReady) await ReconciliationStorageService.saveRun(reconPayload, secContext);
 
       // =========================================================================
       // STAGE 7: ANALYSING
@@ -377,121 +306,10 @@ export class AutomaticProcessingPipeline {
 
       const discrepancySummary = DeterministicDiagnosticsEngine.diagnose(diagnosticInput);
 
-      // Multi-Period Processing: Reconcile, diagnose, and persist each monthly sheet if present
-      const monthlyReconciliations: MonthlyReconciliationDetail[] = [];
-      if (Array.isArray(extractedInvoice.monthlyPeriods) && extractedInvoice.monthlyPeriods.length > 0) {
-        for (const period of extractedInvoice.monthlyPeriods) {
-          const pInvoice = periodToInvoiceData(period);
-          const pStart = period.billingStart ? new Date(period.billingStart).getTime() : 0;
-          const pEnd = period.billingEnd ? new Date(period.billingEnd).getTime() + 86400000 : Infinity;
-
-          const pIntervals = canonicalIntervals.filter((r: any) => {
-            const t = r.ts ? new Date(r.ts).getTime() : 0;
-            return t >= pStart && t <= pEnd;
-          });
-          const activePIntervals = pIntervals.length > 0 ? pIntervals : canonicalIntervals;
-
-          const pPeak = activePIntervals.reduce((s: number, r: any) => s + (r.peak_kwh || 0), 0);
-          const pStd = activePIntervals.reduce((s: number, r: any) => s + (r.standard_kwh || 0), 0);
-          const pOff = activePIntervals.reduce((s: number, r: any) => s + (r.off_peak_kwh || 0), 0);
-          const pTot = activePIntervals.reduce((s: number, r: any) => s + (r.kwh || 0), 0);
-          const pMaxKva = activePIntervals.reduce((m: number, r: any) => Math.max(m, r.kva || 0), 0);
-          const pTotKvarh = activePIntervals.reduce((s: number, r: any) => s + (r.kvarh || 0), 0);
-          const pPf =
-            activePIntervals.length > 0
-              ? activePIntervals.reduce((s: number, r: any) => s + (r.power_factor || 1), 0) /
-                activePIntervals.length
-              : 0.98;
-
-          const pReconInput: AuthoritativeReconciliationInput = {
-            tenant_id: tenantId,
-            invoice_id: pInvoice.invoiceNumber || `INV-${runId}-${period.sheetName}`,
-            invoice_number: pInvoice.invoiceNumber || `INV-${runId}-${period.sheetName}`,
-            account_number: pInvoice.accountNumber || extractedInvoice.accountNumber || "",
-            billing_start: period.billingStart,
-            billing_end: period.billingEnd,
-            tariff_version: tariffVersion,
-
-            billed_peak_kwh: new Decimal(pInvoice.peakKWh?.toString() || "0"),
-            billed_standard_kwh: new Decimal(pInvoice.standardKWh?.toString() || "0"),
-            billed_off_peak_kwh: new Decimal(pInvoice.offPeakKWh?.toString() || "0"),
-            billed_total_kwh: new Decimal(pInvoice.totalKWh?.toString() || "0"),
-            billed_maximum_demand_kva: new Decimal(pInvoice.maxDemandKVA?.toString() || "0"),
-            billed_ratcheted_demand_kva: new Decimal(pInvoice.maxDemandKVA?.toString() || "0"),
-            billed_reactive_energy_kvarh: new Decimal(pInvoice.reactive?.toString() || "0"),
-            billed_energy_charges_zar: new Decimal(
-              (
-                (pInvoice.peakEnergyCharge || 0) +
-                (pInvoice.standardEnergyCharge || 0) +
-                (pInvoice.offPeakEnergyCharge || 0)
-              ).toString(),
-            ),
-            billed_demand_charges_zar: new Decimal(pInvoice.networkDemandCharge?.toString() || "0"),
-            billed_network_charges_zar: new Decimal(
-              (
-                (pInvoice.transmissionNetworkCharge || 0) + (pInvoice.networkCapacityCharge || 0)
-              ).toString(),
-            ),
-            billed_service_charges_zar: new Decimal(pInvoice.serviceCharge?.toString() || "0"),
-            billed_ancillary_charges_zar: new Decimal(pInvoice.ancillary?.toString() || "0"),
-            billed_vat_zar: new Decimal(pInvoice.vat?.toString() || "0"),
-            billed_total_invoice_zar: new Decimal(pInvoice.totalInclVat?.toString() || "0"),
-
-            calc_peak_kwh: new Decimal(pPeak.toString()),
-            calc_standard_kwh: new Decimal(pStd.toString()),
-            calc_off_peak_kwh: new Decimal(pOff.toString()),
-            calc_total_kwh: new Decimal(pTot.toString()),
-            calc_maximum_demand_kva: new Decimal(pMaxKva.toString()),
-            calc_reactive_energy_kvarh: new Decimal(pTotKvarh.toString()),
-            calc_power_factor: new Decimal(pPf.toString()),
-          };
-
-          const pReconPayload = DeterministicReconciliationEngine.reconcile(pReconInput);
-          const pDiag = DeterministicDiagnosticsEngine.diagnose({
-            reconciliationRun: pReconPayload,
-            telemetryRecords: activePIntervals,
-            extractedInvoice: pInvoice,
-          });
-
-          // Persist child period invoice and reconciliation record
-          await InvoiceStorageService.saveInvoiceRecord({
-            id: pInvoice.invoiceNumber,
-            invoiceNumber: pInvoice.invoiceNumber,
-            accountNumber: pInvoice.accountNumber,
-            customerName: pInvoice.customerName,
-            billingPeriod: pInvoice.billingPeriod,
-            billingStart: pInvoice.billingPeriodStart,
-            billingEnd: pInvoice.billingPeriodEnd,
-            totalKwh: pInvoice.totalKWh,
-            peakKwh: pInvoice.peakKWh,
-            standardKwh: pInvoice.standardKWh,
-            offPeakKwh: pInvoice.offPeakKWh,
-            maxDemandKva: pInvoice.maxDemandKVA,
-            totalAmount: pInvoice.totalInclVat,
-            tariffName: pInvoice.tariffName,
-            sourceFileName: input.invoiceFile.name,
-            sheetName: period.sheetName,
-            parentBatchRunId: runId,
-            organisation_id: tenantId,
-          });
-
-          await ReconciliationStorageService.saveRun(pReconPayload, secContext);
-
-          monthlyReconciliations.push({
-            periodName: period.sheetName,
-            billingStart: period.billingStart,
-            billingEnd: period.billingEnd,
-            extractedInvoice: pInvoice,
-            reconciliation: pReconPayload,
-            discrepancyAnalysis: pDiag,
-          });
-        }
-      }
-
       // =========================================================================
       // STAGE 8: COMPLETE
       // =========================================================================
-      notify("COMPLETE", 100, "Complete: End-to-end reconciliation & anomaly analysis finished");
+      notify("COMPLETE", 100, outcome.message);
 
       return {
         pipelineRunId: runId,
@@ -503,7 +321,6 @@ export class AutomaticProcessingPipeline {
         normalizedDeterminants: normalizedSummary,
         reconciliation: reconPayload,
         discrepancyAnalysis: discrepancySummary,
-        monthlyReconciliations: monthlyReconciliations.length > 0 ? monthlyReconciliations : undefined,
         startedAt,
         completedAt: new Date().toISOString(),
       };

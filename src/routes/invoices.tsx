@@ -46,6 +46,7 @@ export const Route = createFileRoute("/invoices")({
 
 function InvoicesPage() {
   const [activeDoc, setActiveDoc] = useState<ExtractedInvoiceDocument | null>(null);
+  const [stagedInvoice, setStagedInvoice] = useState<{ hash: string; invoice: InvoiceData } | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [viewMode, setViewMode] = useState<"workspace" | "upload" | "table">("table");
 
@@ -96,29 +97,19 @@ function InvoicesPage() {
       const arrayBuffer = await file.arrayBuffer();
       const hash = await InvoiceStorageService.computeSha256(new Uint8Array(arrayBuffer));
 
-      let pageTexts: string[] = [];
-      let isScanned = false;
-      let ocrConfidence = 95;
-      let pdfRes: any = null;
-
-      try {
-        pdfRes = await extractInvoiceFromPdf(file);
-        if (pdfRes?.rawText && pdfRes.rawText.trim().length > 20) {
-          pageTexts = [pdfRes.rawText];
-          isScanned = pdfRes.invoice?.source?.includes("scanned") || false;
-          if (pdfRes.invoice?.extraction?.overallConfidence) {
-            ocrConfidence = pdfRes.invoice.extraction.overallConfidence;
-          }
-        }
-      } catch (ocrErr: any) {
-        console.warn("OCR/PDF text extraction fallback:", ocrErr);
+      const pdfRes = await extractInvoiceFromPdf(file);
+      const isPdf = /\.pdf$/i.test(file.name) || file.type === "application/pdf";
+      const unreadablePages = pdfRes.pages.filter((page) => page.method === "unreadable").map((page) => page.pageNumber);
+      if (isPdf && (!pdfRes.pages.length || unreadablePages.length)) {
+        throw new Error(unreadablePages.length
+          ? `Could not read PDF page(s) ${unreadablePages.join(", ")}. Upload a clearer copy of the full invoice.`
+          : "Could not open the PDF to verify its pages. Upload an unlocked, readable copy.");
       }
-
-      if (pageTexts.length === 0) {
-        const contentStr = new TextDecoder().decode(arrayBuffer);
-        pageTexts = [contentStr];
-        isScanned = file.type.includes("pdf") && contentStr.length < 50;
-      }
+      const pageTexts = pdfRes.pages.length ? pdfRes.pages.map((page) => page.text) : [pdfRes.rawText];
+      if (!pageTexts.some((text) => text.trim())) throw new Error("No readable invoice text was found.");
+      const isScanned = pdfRes.invoice.extraction?.documentType === "scanned-pdf";
+      const ocrConfidence = (pdfRes.invoice.extraction?.overallConfidence ?? 0) / 100;
+      const pagesToReview = pdfRes.pages.filter((page) => page.needsReview).map((page) => page.pageNumber);
 
       const extracted = await LayeredExtractor.extractDocument({
         filename: file.name,
@@ -126,6 +117,7 @@ function InvoicesPage() {
         sha256Hash: hash,
         isScanned,
         ocrConfidence,
+        pageConfidences: pdfRes.pages.length ? pdfRes.pages.map((page) => page.confidence / 100) : undefined,
       });
 
       // Augment any values found by pdfRes if LayeredExtractor left them blank
@@ -145,7 +137,11 @@ function InvoicesPage() {
         }
       }
 
-      extracted.lifecycle_state = "EXTRACTED";
+      extracted.lifecycle_state = pagesToReview.length ? "REVIEW_REQUIRED" : "EXTRACTED";
+      if (pagesToReview.length) {
+        extracted.metadata.needs_human_review = true;
+        extracted.metadata.pages_needing_review = pagesToReview;
+      }
 
       // Reflect into application state for immediate reconciliation and dashboard visibility
       const store = useApp.getState();
@@ -207,15 +203,18 @@ function InvoicesPage() {
         ),
       };
 
-      store.setInvoice(mappedInvoice);
-      store.setCustomer({
-        name: mappedInvoice.customerName,
-        accountNumber: mappedInvoice.accountNumber,
-        meter: mappedInvoice.meterNumber,
-        address: mappedInvoice.address || "",
-        nmd: mappedInvoice.nmd || 0,
-      });
-      await LocalWorkspaceStore.saveDataset(mappedInvoice, store.rows);
+      setStagedInvoice({ hash, invoice: mappedInvoice });
+      if (pagesToReview.length === 0 && !extracted.metadata.needs_human_review) {
+        store.setInvoice(mappedInvoice);
+        store.setCustomer({
+          name: mappedInvoice.customerName,
+          accountNumber: mappedInvoice.accountNumber,
+          meter: mappedInvoice.meterNumber,
+          address: mappedInvoice.address || "",
+          nmd: mappedInvoice.nmd || 0,
+        });
+        await LocalWorkspaceStore.saveDataset(mappedInvoice, store.rows);
+      }
 
       // Check duplicate
       const dupCheck = InvoiceLifecycleService.isDuplicate(
@@ -233,6 +232,8 @@ function InvoicesPage() {
 
       if (dupCheck.isDuplicate) {
         toast.error(`Duplicate Invoice Warning: ${dupCheck.reason}`, { id: "inv-extract" });
+      } else if (pagesToReview.length) {
+        toast(`Review PDF page(s) ${pagesToReview.join(", ")} before approving this invoice.`, { id: "inv-extract" });
       } else {
         toast.success("Invoice extracted successfully!", { id: "inv-extract" });
       }
@@ -250,6 +251,24 @@ function InvoicesPage() {
   const handleApprove = async (doc: ExtractedInvoiceDocument) => {
     const res = await InvoiceStorageService.saveExtractedInvoice(doc);
     if (res.success) {
+      if (stagedInvoice?.hash === doc.metadata.sha256_hash) {
+        const approved: InvoiceData = {
+          ...stagedInvoice.invoice,
+          invoiceNumber: doc.invoice_number.value || stagedInvoice.invoice.invoiceNumber,
+          accountNumber: doc.account_number.value || stagedInvoice.invoice.accountNumber,
+          meterNumber: doc.meter_number.value || stagedInvoice.invoice.meterNumber,
+          billingPeriodStart: doc.billing_period_start.value || stagedInvoice.invoice.billingPeriodStart,
+          billingPeriodEnd: doc.billing_period_end.value || stagedInvoice.invoice.billingPeriodEnd,
+          tariffName: doc.tariff_name.value || stagedInvoice.invoice.tariffName,
+          totalInclVat: doc.total_invoice_amount.value || stagedInvoice.invoice.totalInclVat,
+          totalKWh: doc.total_kwh.value ?? stagedInvoice.invoice.totalKWh,
+          maxDemandKVA: doc.maximum_demand.value ?? stagedInvoice.invoice.maxDemandKVA,
+          reconciliationReviewRequired: false,
+        };
+        const store = useApp.getState();
+        store.setInvoice(approved);
+        await LocalWorkspaceStore.saveDataset(approved, store.rows);
+      }
       toast.success(`Invoice ${doc.invoice_number.value} saved & persisted!`);
       setActiveDoc(doc);
       fetchInvoicesList();

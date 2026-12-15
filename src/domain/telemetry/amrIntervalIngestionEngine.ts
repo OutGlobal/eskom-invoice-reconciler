@@ -106,6 +106,11 @@ export class AmrIntervalIngestionEngine {
 
     // Step 3 & 4: Header & Timestamp Column Identification
     const detectedHeaders = this.identifyColumns(headerRow, fileStructure.headerRowIndex);
+    // A cumulative register reading is a quantity, not a meter identifier.
+    if (detectedHeaders.meterColumn && (detectedHeaders.meterColumn === detectedHeaders.cumulativeRegisterColumn ||
+      /dial|reading|consumption|(?:^|[^a-z])k(?:wh|va|var)(?:[^a-z]|$)/i.test(detectedHeaders.meterColumn))) {
+      detectedHeaders.meterColumn = undefined;
+    }
 
     if (
       !detectedHeaders.timestampColumn &&
@@ -130,6 +135,56 @@ export class AmrIntervalIngestionEngine {
         "NO_ENERGY_COLUMNS_DETECTED: No active power (kW), energy (kWh), or register dial columns found in file headers.",
       );
       return this.createFailureResult(filename, parsedStructure, errors, warnings, detectedHeaders);
+    }
+
+    if (detectedHeaders.meterColumn) {
+      const column = detectedHeaders.meterColumn;
+      const grouped = new Map<string, typeof dataRows>();
+      for (const row of dataRows) {
+        const meter = String(row[column] ?? "").trim().toUpperCase();
+        if (!grouped.has(meter)) grouped.set(meter, []);
+        grouped.get(meter)!.push(row);
+      }
+      if (grouped.size > 1) {
+        const csv = (value: unknown) => `"${String(value instanceof Date ? value.toISOString().slice(0, 19) : value ?? "").replace(/"/g, '""')}"`;
+        const keys = Object.keys(dataRows[0]);
+        const runs = [...grouped.entries()].filter(([key]) => key && (!options?.meterId || key === options.meterId.toUpperCase().trim())).map(([meterId, group]) =>
+          this.processIntervalStream(filename.replace(/\.[^.]+$/, ".csv"),
+            [keys.map(csv).join(","), ...group.map((row) => keys.map((key) => csv(row[key])).join(","))].join("\n"),
+            { ...options, meterId }));
+        if (!runs.length) {
+          return this.createFailureResult(filename, parsedStructure,
+            ["METER_NOT_FOUND: No readings were found for the selected meter."], []);
+        }
+        const intervals = runs.flatMap((run) => run.intervals).sort((a,b) => a.timestamp_utc.localeCompare(b.timestamp_utc));
+        return {
+          success: runs.every((run) => run.success) && intervals.length > 0,
+          intervals,
+          summary: {
+            ...runs[0].summary,
+            meterId: options?.meterId ?? "MULTIPLE",
+            timeRange: {
+              ...runs[0].summary.timeRange,
+              startUtc: intervals[0]?.timestamp_utc ?? runs[0].summary.timeRange.startUtc,
+              endUtc: intervals.at(-1)?.timestamp_utc ?? runs[0].summary.timeRange.endUtc,
+              startLocal: intervals[0]?.local_timestamp ?? runs[0].summary.timeRange.startLocal,
+              endLocal: intervals.at(-1)?.local_timestamp ?? runs[0].summary.timeRange.endLocal,
+            },
+            intervals: Object.fromEntries(Object.keys(runs[0].summary.intervals).map((key) => [key,
+              runs.reduce((total, run) => total + Number(run.summary.intervals[key as keyof typeof run.summary.intervals] ?? 0), 0)
+            ])) as typeof runs[0]["summary"]["intervals"],
+            totals: {
+              ...runs[0].summary.totals,
+              totalActiveEnergyKwh: runs.reduce((total, run) => total + run.summary.totals.totalActiveEnergyKwh, 0),
+              totalReactiveEnergyKvarh: runs.reduce((total, run) => total + run.summary.totals.totalReactiveEnergyKvarh, 0),
+              peakDemandKw: Math.max(...runs.map((run) => run.summary.totals.peakDemandKw)),
+              peakDemandKva: Math.max(...runs.map((run) => run.summary.totals.peakDemandKva)),
+            },
+          },
+          errors: runs.flatMap((run) => run.errors),
+          warnings: [...runs.flatMap((run) => run.warnings), "MULTIPLE_METERS: Telemetry was partitioned by meter before normalization."],
+        };
+      }
     }
 
     // Step 5: Identify Meter Identifier

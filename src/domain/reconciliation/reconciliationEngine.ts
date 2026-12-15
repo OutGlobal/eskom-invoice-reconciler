@@ -51,6 +51,8 @@ export interface AuthoritativeReconciliationInput {
   billing_start: string;
   billing_end: string;
   tariff_version?: TariffVersionDefinition | string | any;
+  tariff_version_ids?: string[];
+  pricing_override?: import("../tariff/types").TariffCalculationResult;
   calendar_version_id?: string;
 
   // Billed Values from Extracted Invoice
@@ -78,6 +80,8 @@ export interface AuthoritativeReconciliationInput {
   calc_ratcheted_demand_kva?: Decimal;
   calc_reactive_energy_kvarh?: Decimal;
   calc_power_factor?: Decimal;
+  notified_maximum_demand_kva?: Decimal;
+  seasonal_energy_kwh?: import("../tariff/types").DeterministicCalculationInput["seasonal_energy_kwh"];
 
   // Idempotency & Calculation Engine Versioning (Requirement 27 & 31)
   run_id?: string;
@@ -118,7 +122,7 @@ export class DeterministicReconciliationEngine {
       throw new Error("Upload an applicable tariff document before reconciliation.");
     }
     const tariffDef: TariffVersionDefinition = input.tariff_version;
-    const tariffVerId = `${tariffDef.header.tariff_code}_${tariffDef.header.version}`;
+    const tariffVerId = input.tariff_version_ids?.join(" + ") || `${tariffDef.header.tariff_code}_${tariffDef.header.version}`;
 
     // 1. Resolve calculated telemetry values from uploaded determinants only.
     const peakKwh = input.calc_peak_kwh ?? input.billed_peak_kwh;
@@ -136,7 +140,8 @@ export class DeterministicReconciliationEngine {
     const tariffCalcInput = {
       billing_start: input.billing_start,
       billing_end: input.billing_end,
-      notified_maximum_demand_kva: ratchetDemandKva,
+      notified_maximum_demand_kva: input.notified_maximum_demand_kva ?? ratchetDemandKva,
+      seasonal_energy_kwh: input.seasonal_energy_kwh,
       utilised_capacity_kva: maxDemandKva,
       maximum_demand_kva: billingDemandKva,
       active_energy_kwh: totalKwh,
@@ -147,7 +152,7 @@ export class DeterministicReconciliationEngine {
       power_factor: powerFactor,
     };
 
-    const calcResult = DeterministicTariffEngine.calculate(tariffCalcInput, tariffDef);
+    const calcResult = input.pricing_override ?? DeterministicTariffEngine.calculate(tariffCalcInput, tariffDef);
 
     // Sum charge categories from calculated tariff items
     let calcEnergyZar = new Decimal(0);
@@ -439,6 +444,7 @@ export class DeterministicReconciliationEngine {
       variance_total_zar: totalVarianceZar,
       variance_percentage: variancePct,
       determinant_comparisons: comparisons,
+      pricing: calcResult,
     };
   }
 

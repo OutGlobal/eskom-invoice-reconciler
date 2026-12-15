@@ -91,51 +91,6 @@ export class TesseractWorkerPool {
   }
 
   /**
-   * Encodes raw uncompressed RGBA pixel buffer to standard 32-bit BMP buffer for Leptonica/Tesseract
-   */
-  private static encodeRgbaToBmp(
-    rgba: Uint8Array | Uint8ClampedArray,
-    width: number,
-    height: number,
-  ): Buffer {
-    const rowSize = width * 4;
-    const pixelArraySize = rowSize * height;
-    const fileSize = 54 + pixelArraySize;
-    const bmp = Buffer.alloc(fileSize);
-
-    // BITMAPFILEHEADER
-    bmp.write("BM", 0);
-    bmp.writeUInt32LE(fileSize, 2);
-    bmp.writeUInt32LE(0, 6);
-    bmp.writeUInt32LE(54, 10);
-
-    // BITMAPINFOHEADER
-    bmp.writeUInt32LE(40, 14);
-    bmp.writeInt32LE(width, 18);
-    bmp.writeInt32LE(-height, 22); // Negative height for top-down bitmap
-    bmp.writeUInt16LE(1, 26);
-    bmp.writeUInt16LE(32, 28);
-    bmp.writeUInt32LE(0, 30);
-    bmp.writeUInt32LE(pixelArraySize, 34);
-    bmp.writeInt32LE(11811, 38); // ~300 DPI
-    bmp.writeInt32LE(11811, 42);
-    bmp.writeUInt32LE(0, 46);
-    bmp.writeUInt32LE(0, 50);
-
-    // Convert RGBA to BGRA
-    let dst = 54;
-    for (let i = 0; i < rgba.length; i += 4) {
-      bmp[dst] = rgba[i + 2] ?? 0; // Blue
-      bmp[dst + 1] = rgba[i + 1] ?? 0; // Green
-      bmp[dst + 2] = rgba[i] ?? 0; // Red
-      bmp[dst + 3] = rgba[i + 3] ?? 255; // Alpha
-      dst += 4;
-    }
-
-    return bmp;
-  }
-
-  /**
    * Executes real Tesseract.js recognition
    */
   private static async executeTesseract(
@@ -149,16 +104,53 @@ export class TesseractWorkerPool {
     const { createWorker } = await import("tesseract.js");
 
     const lang = options.language || "eng";
-    let worker: any = null;
+    let worker: Awaited<ReturnType<typeof createWorker>>;
+    let onWorkerError!: (error: unknown) => void;
+    const initializationFailure = new Promise<never>((_, reject) => {
+      // Tesseract rejects individual job promises itself. Providing this callback
+      // prevents the worker message handler from also throwing a global exception.
+      onWorkerError = (error) => reject(error instanceof Error ? error : new Error(String(error)));
+    });
     try {
-      const origin = typeof window !== "undefined" ? window.location.origin : "";
-      const base = origin || "";
-      worker = await createWorker(lang, 1, {
-        workerPath: `${base}/tesseract/worker.min.js`,
-        corePath: `${base}/tesseract/tesseract-core-lstm.wasm.js`,
-        langPath: `${base}/tessdata`,
-        gzip: true,
-      });
+      if (typeof window === "undefined") {
+        // Node needs Tesseract's native worker entry, not the browser asset URL.
+        // Select bundled language data rather than downloading it during ingestion.
+        const { access } = await import("node:fs/promises");
+        const { resolve } = await import("node:path");
+        const languages = lang.split("+");
+        if (languages.some((language) => !/^[a-z][a-z0-9_]*$/i.test(language))) {
+          throw new Error("Invalid OCR language identifier");
+        }
+        const roots = ["public/tessdata", ".output/public/tessdata", "node_modules/@tesseract.js-data/eng/4.0.0_best_int"];
+        let langPath: string | undefined;
+        for (const root of roots) {
+          const candidate = resolve(root);
+          try {
+            await Promise.all(languages.map((language) => access(resolve(candidate, `${language}.traineddata.gz`))));
+            langPath = candidate;
+            break;
+          } catch {
+            // Try the next bundled location.
+          }
+        }
+        if (!langPath) throw new Error("Bundled OCR language data is unavailable");
+        worker = await Promise.race([
+          createWorker(lang, 1, { langPath, gzip: true, cacheMethod: "none", errorHandler: onWorkerError }),
+          initializationFailure,
+        ]);
+      } else {
+        const base = window.location.origin;
+        worker = await Promise.race([
+          createWorker(lang, 1, {
+            workerPath: `${base}/tesseract/worker.min.js`,
+            corePath: `${base}/tesseract/tesseract-core-lstm.wasm.js`,
+            langPath: `${base}/tessdata`,
+            gzip: true,
+            errorHandler: onWorkerError,
+          }),
+          initializationFailure,
+        ]);
+      }
     } catch (error) {
       throw new Error(`Unable to initialize local OCR worker: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -199,8 +191,15 @@ export class TesseractWorkerPool {
         if (isPng || isJpg || isBmp) {
           inputTarget = Buffer.from(imageData);
         } else {
-          // Raw RGBA pixels - encode to standard 32-bit BMP buffer for Leptonica
-          inputTarget = this.encodeRgbaToBmp(imageData, width, height);
+          // PNG avoids Tesseract's BMP path, which enumerates every pixel byte
+          // before decoding and can throw on normal high-resolution PDF pages.
+          const { encode } = await import("fast-png");
+          inputTarget = Buffer.from(encode({
+            width,
+            height,
+            channels: 4,
+            data: new Uint8Array(imageData.buffer, imageData.byteOffset, imageData.byteLength),
+          }));
         }
       }
 
@@ -375,7 +374,7 @@ export class TesseractWorkerPool {
         });
       }
 
-      const avgConfidence = wordCount > 0 ? Number((totalConfidence / wordCount).toFixed(2)) : 0;
+      const avgConfidence = wordCount > 0 ? Number((totalConfidence / wordCount).toFixed(2)) : (Number(data?.confidence) || 0);
 
       return {
         fullText: res.data.text || "",

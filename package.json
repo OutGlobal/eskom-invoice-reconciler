@@ -4,8 +4,11 @@
   "sideEffects": false,
   "type": "module",
   "scripts": {
+    "predev": "node scripts/prepare-pdf-assets.mjs",
     "dev": "vite dev",
+    "prebuild": "node scripts/prepare-pdf-assets.mjs",
     "build": "npm run test && npm run test:security && npm run test:charges && npm run test:billing-window && npm run test:commodities && vite build",
+    "prebuild:dev": "node scripts/prepare-pdf-assets.mjs",
     "build:dev": "vite build --mode development",
     "preview": "vite preview",
     "test": "node --import tsx src/lib/__tests__/comprehensive_enterprise_test_suite.test.ts",
@@ -22,8 +25,6 @@
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",
-    "@lovable.dev/mcp-js": "^0.24.0",
-    "@modelcontextprotocol/sdk": "^1.29.0",
     "@radix-ui/react-accordion": "^1.2.12",
     "@radix-ui/react-alert-dialog": "^1.1.15",
     "@radix-ui/react-aspect-ratio": "^1.1.8",
@@ -65,6 +66,7 @@
     "date-fns": "^4.4.0",
     "decimal.js-light": "^2.5.1",
     "embla-carousel-react": "^8.6.0",
+    "fast-png": "^6.4.0",
     "input-otp": "^1.4.2",
     "jspdf": "^4.2.1",
     "jspdf-autotable": "^5.0.8",
@@ -85,8 +87,8 @@
     "utif": "^3.1.0",
     "vaul": "^1.1.2",
     "vite-tsconfig-paths": "^6.0.2",
-    "xlsx": "^0.18.5",
-    "zod": "^3.24.2",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
+    "zod": "^4.6.7",
     "zustand": "^5.0.14"
   },
   "devDependencies": {

@@ -51,6 +51,7 @@ export class DashboardService {
       rows: any[];
       batchInvoices?: any[];
       validationIssues?: any[];
+      workspaceSettlementReady?: boolean;
     },
     context?: UserSecurityContext,
   ): Promise<AggregatedDashboardData> {
@@ -832,6 +833,7 @@ export class DashboardService {
       rows: any[];
       batchInvoices?: any[];
       validationIssues?: any[];
+      workspaceSettlementReady?: boolean;
     },
     timestamp: string,
   ): AggregatedDashboardData {
@@ -844,10 +846,12 @@ export class DashboardService {
       rows,
       batchInvoices,
       validationIssues,
+      workspaceSettlementReady,
     } = storeData;
 
     const invoices =
-      batchInvoices && batchInvoices.length > 0 ? batchInvoices : invoice ? [invoice] : [];
+      workspaceSettlementReady !== undefined ? (invoice ? [invoice] : []) :
+        batchInvoices && batchInvoices.length > 0 ? batchInvoices : invoice ? [invoice] : [];
 
     if (invoices.length === 0 && (!rows || rows.length === 0)) {
       return this.createEmptyDashboardData(timestamp);
@@ -870,9 +874,11 @@ export class DashboardService {
     for (const inv of invoices) {
       if (inv.accountNumber) uniqueAccounts.add(inv.accountNumber);
 
-      const billed = new Decimal(inv.invoiceTotal || invoiceTotal || 0);
+      const billed = new Decimal(workspaceSettlementReady === undefined
+        ? (inv.invoiceTotal || invoiceTotal || 0)
+        : (inv.totalInclVat ?? inv.invoiceTotal ?? invoiceTotal ?? 0));
       const calc = new Decimal(calculatedTotal || 0);
-      const diff = billed.minus(calc);
+      const diff = workspaceSettlementReady === false ? new Decimal(0) : billed.minus(calc);
 
       totalBilled = totalBilled.plus(billed);
       totalCalculated = totalCalculated.plus(calc);
@@ -883,7 +889,7 @@ export class DashboardService {
         underbilling = underbilling.plus(diff.abs());
       }
 
-      if (inv.extraction?.needsReview) {
+      if (workspaceSettlementReady === false || inv.extraction?.needsReview) {
         reviewCount++;
       } else {
         processedCount++;
@@ -898,11 +904,11 @@ export class DashboardService {
       if (demand > maxDemandKva) maxDemandKva = demand;
     }
 
-    const totalVar = totalBilled.minus(totalCalculated);
+    const totalVar = workspaceSettlementReady === false ? new Decimal(0) : totalBilled.minus(totalCalculated);
     const pctErr = totalBilled.toNumber()
       ? (totalVar.toNumber() / totalBilled.toNumber()) * 100
       : 0;
-    const isPass = Math.abs(pctErr) < 2.0;
+    const isPass = workspaceSettlementReady !== false && Math.abs(pctErr) < 2.0;
 
     const uniqueSites = new Set<string>();
     const availableSitesMap = new Map<string, AvailableSiteItem>();
@@ -955,7 +961,7 @@ export class DashboardService {
       invoicesProcessed: processedCount,
       invoicesAwaitingReview: reviewCount,
       invoicesSuccessfullyReconciled: isPass ? invoices.length : 0,
-      reconciliationFailures: isPass ? 0 : invoices.length,
+      reconciliationFailures: workspaceSettlementReady === false || isPass ? 0 : invoices.length,
       totalBilledAmountZar: totalBilled.toNumber(),
       totalCalculatedAmountZar: totalCalculated.toNumber(),
       totalVarianceZar: totalVar.toNumber(),
@@ -973,7 +979,7 @@ export class DashboardService {
       totalExpected: totalCalculated.toNumber(),
       totalVariance: totalVar.toNumber(),
       potentialFinancialDiscrepancies: Math.abs(totalVar.toNumber()),
-      dataCoveragePct: rows && rows.length > 0 ? 100.0 : null,
+      dataCoveragePct: rows && rows.length > 0 && workspaceSettlementReady !== false ? 100.0 : null,
     };
 
     let calculatedPf: number | null = null;

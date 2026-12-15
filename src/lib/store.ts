@@ -82,6 +82,9 @@ export interface InvoiceData {
   invoiceTotal?: number | null;
   totalInclVat?: number | null;
   reconciledTotal?: number | null;
+  reconciliationReviewRequired?: boolean;
+  confirmedMeterDatasetId?: string;
+  confirmedMeterDatasetAlignment?: "start" | "end";
   // Extended (optional) fields extracted from real Eskom invoices
   invoiceNo?: string;
   billingDate?: string;
@@ -163,6 +166,12 @@ export interface InvoiceExtractionAudit {
   };
   fields: Record<string, InvoiceFieldExtraction>;
   rawTextPreview: string;
+  pageCoverage?: Array<{
+    pageNumber: number;
+    method: "embedded-text" | "ocr" | "unreadable";
+    confidence: number;
+    needsReview: boolean;
+  }>;
 }
 
 export interface NormalizedInvoiceJson {
@@ -331,16 +340,10 @@ export const useApp = create<AppState>((set) => ({
   // Clean empty state for production default (real user data populated on upload)
   invoice: null,
   setInvoice: (invoice) =>
-    set(
-      invoice
-        ? {
-            invoice,
-            invoiceTotal: invoice.invoiceTotal ?? 0,
-            billingStart: invoice.billingPeriodStart || "",
-            billingEnd: invoice.billingPeriodEnd || "",
-          }
-        : { invoice: null, invoiceTotal: 0 },
-    ),
+    set(invoice ? activateInvoice(invoice, []) : {
+      invoice: null, invoiceTotal: 0, invoiceItems: [], invoiceLines: {}, billingStart: "", billingEnd: "",
+      customer: { name: "", meter: "", accountNumber: "", address: "", nmd: 0 },
+    }),
 
   invoiceItems: [],
   setInvoiceItems: (invoiceItems) => set({ invoiceItems }),

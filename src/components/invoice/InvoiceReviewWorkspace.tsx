@@ -222,6 +222,11 @@ export const InvoiceReviewWorkspace: React.FC<InvoiceReviewWorkspaceProps> = ({
 
   return (
     <div className="bg-white dark:bg-gray-900 rounded-xl shadow-lg border border-gray-200 dark:border-gray-800 overflow-hidden">
+      {!!doc.metadata.pages_needing_review?.length && (
+        <p role="status" className="border-b border-amber-300 bg-amber-50 px-6 py-3 text-sm text-amber-900">
+          Check page(s) {doc.metadata.pages_needing_review.join(", ")} against the original PDF before approving this invoice.
+        </p>
+      )}
       {/* Workspace Header & Lifecycle Stepper */}
       <div className="p-6 border-b border-gray-200 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-950/50">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">

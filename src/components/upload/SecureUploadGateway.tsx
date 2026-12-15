@@ -1,3 +1,5 @@
+import { mergeWorkspaceMeterRows, toMeasurement } from "@/domain/reconciliation/workspaceMeterRows";
+import { refreshWorkspaceReconciliation } from "@/domain/reconciliation/useWorkspaceReconciliation";
 import { useState, useEffect, useMemo, useRef } from "react";
 import { supabase } from "@/lib/supabase";
 import { identityFromVerifiedUser } from "@/domain/security/verifiedIdentity";
@@ -143,23 +145,6 @@ const SOURCE_TABS: { label: string; value: string; icon: any }[] = [
   { label: "Tariff Documents", value: "TARIFF_DOCUMENT", icon: FileCheck },
 ];
 
-function toMeasurement(row: any): Measurement {
-  const ts = new Date(row.timestamp_utc ?? row.ts ?? row.timestamp ?? NaN);
-  const intervalMinutes = row.interval_minutes ?? row.interval_duration_minutes ?? 30;
-  const hours = intervalMinutes / 60;
-  const period = String(row.tou ?? row.tou_period ?? "").toLowerCase();
-  return {
-    ts,
-    kW: row.kW ?? row.active_power_kw ?? row.kw ?? (row.kwh ?? 0) / hours,
-    kVAr: row.kVAr ?? row.kvar ?? (row.reactive_energy_kvarh ?? row.kvarh ?? 0) / hours,
-    kVA: row.kVA ?? row.apparent_power_kva ?? row.kva ?? 0,
-    pf: row.pf ?? row.power_factor ?? 0.96,
-    tou: period === "peak" || period === "standard" ? period : period ? "offPeak" : classifyTou(ts),
-    intervalMinutes,
-    estimated: row.quality_status === "estimated",
-  };
-}
-
 export function SecureUploadGateway() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const workspaceRows = useApp((state) => state.rows);
@@ -192,17 +177,7 @@ export function SecureUploadGateway() {
   // Runs the reconciliation engine straight after an upload, using whatever the
   // workspace now holds (invoice + interval telemetry + uploaded tariff).
   const runReconciliationAfterUpload = () => {
-    const state = useApp.getState();
-    const inv = state.invoice;
-    if (inv?.monthlyPeriods && Array.isArray(inv.monthlyPeriods) && inv.monthlyPeriods.length > 0) {
-      const outcomes = runMultiPeriodReconciliation(inv, state.rows);
-      if (outcomes.length > 0) {
-        const result = outcomes.find(({ outcome }) => outcome.payload)?.outcome ?? outcomes[0].outcome;
-        setAutoRecon(result);
-        return result;
-      }
-    }
-    const outcome = runAutomaticReconciliation(state.invoice, state.rows);
+    const outcome = refreshWorkspaceReconciliation();
     setAutoRecon(outcome);
     return outcome;
   };
@@ -396,8 +371,8 @@ export function SecureUploadGateway() {
         customerName: ext.customerName || ext.pod || ext.premiseId || "",
         accountNumber: ext.accountNumber || "",
         meterNumber: ext.meterNumber || ext.meterSerial || "",
-        tariffName: ext.tariff || "Megaflex",
-        voltage: ext.voltage || "33 kV",
+        tariffName: ext.tariff || "",
+        voltage: ext.voltage || "",
         nmd: ext.notifiedMaximumDemand || 0,
         billingPeriod: ext.billingPeriod || "",
         billingPeriodStart: ext.billingStart,
@@ -421,6 +396,7 @@ export function SecureUploadGateway() {
         totalInclVat: ext.totalInvoice || 0,
         monthlyPeriods: ext.monthlyPeriods,
         requiresBilledInvoice: Boolean(ext.monthlyPeriods?.length),
+        reconciliationReviewRequired: res.batchJob.state === "REVIEW_REQUIRED" || res.uploadRecord?.processingStatus === "PARTIALLY_PROCESSED",
       };
 
       store.setInvoice(mappedInvoice);
@@ -488,7 +464,9 @@ export function SecureUploadGateway() {
 
     // 2. If interval telemetry was extracted, reflect in app store rows
     if (res.intervals && res.intervals.length > 0) {
-      const measurements = res.intervals.map(toMeasurement);
+      const measurements = mergeWorkspaceMeterRows(store.rows, res.intervals.map((row) => ({
+        ...toMeasurement(row), datasetId: res.fileHeader.sha256Checksum, datasetName: file.name,
+      })));
       store.setRows(measurements);
       store.addUpload({
         name: file.name,
@@ -496,7 +474,7 @@ export function SecureUploadGateway() {
         type: "meter",
         uploadedAt: new Date(),
       });
-      await LocalWorkspaceStore.saveDataset(store.invoice, measurements);
+      await LocalWorkspaceStore.saveDataset(useApp.getState().invoice, measurements);
     }
 
     // Notify realtime refresh manager for automatic dashboard/charts update
@@ -665,8 +643,8 @@ export function SecureUploadGateway() {
               customerName: ext.customerName || ext.pod || ext.premiseId || "",
               accountNumber: ext.accountNumber || "",
               meterNumber: ext.meterNumber || ext.meterSerial || "",
-              tariffName: ext.tariffName || ext.tariff || "Megaflex",
-              voltage: ext.voltage || "132 kV",
+              tariffName: ext.tariffName || ext.tariff || "",
+              voltage: ext.voltage || "",
               nmd: ext.notifiedMaximumDemand || 0,
               billingPeriod:
                 ext.billingPeriod ||
@@ -695,8 +673,9 @@ export function SecureUploadGateway() {
               vat: ext.vat || 0,
               invoiceTotal: ext.totalInvoice ? ext.totalInvoice - (ext.vat || 0) : 0,
               totalInclVat: ext.totalInvoice || 0,
+              reconciliationReviewRequired: current.resultPayload.reconciliation?.status === "REVIEW_REQUIRED",
               reconciledTotal:
-                current.resultPayload.reconciliation?.calculated_total_zar != null
+                current.resultPayload.reconciliation?.status !== "REVIEW_REQUIRED" && current.resultPayload.reconciliation?.calculated_total_zar != null
                   ? Number(current.resultPayload.reconciliation.calculated_total_zar)
                   : undefined,
             };
@@ -740,7 +719,9 @@ export function SecureUploadGateway() {
             current.resultPayload?.telemetryIntervals &&
             current.resultPayload.telemetryIntervals.length > 0
           ) {
-            const measurements = current.resultPayload.telemetryIntervals.map(toMeasurement);
+            const measurements = mergeWorkspaceMeterRows(useApp.getState().rows, current.resultPayload.telemetryIntervals.map((row) => ({
+              ...toMeasurement(row), datasetId: current.jobId, datasetName: meterFile.name,
+            })));
             useApp.getState().setRows(measurements);
             useApp.getState().addUpload({
               name: meterFile.name,
@@ -795,6 +776,17 @@ export function SecureUploadGateway() {
           },
         );
 
+        if (res.status === "COMPLETED") {
+          if (res.invoiceIngestion?.success) {
+            const applied = res.invoiceIngestion;
+            await applyIngestionResult({ ...applied, extractedInvoice: applied.extractedInvoice ? {
+              ...applied.extractedInvoice,
+              meterNumber: overrides?.overrideMeterId || applied.extractedInvoice.meterNumber,
+              tariff: overrides?.overrideTariffCode || applied.extractedInvoice.tariff,
+            } : undefined }, invoiceFile);
+          }
+          if (res.meterIngestion?.success) await applyIngestionResult(res.meterIngestion, meterFile);
+        }
         setAutomatedResult(res);
         setAutomatedPipelineRunning(false);
       } catch (fallbackErr: any) {

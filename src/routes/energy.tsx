@@ -1,3 +1,4 @@
+import { billingPeriodWindow } from "@/domain/reconciliation/billingPeriodWindow";
 import { createFileRoute } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import {
@@ -41,12 +42,8 @@ export function EnergyPage() {
   const filteredByBucket = useMemo(() => {
     if (!rows.length) return rows;
     if (bucket === "period") {
-      const s = new Date(`${customStart}T00:00:00Z`).getTime();
-      const e = new Date(`${customEnd}T23:59:59Z`).getTime();
-      return rows.filter((r) => {
-        const t = r.ts.getTime();
-        return t >= s && t <= e;
-      });
+      const inPeriod = billingPeriodWindow(customStart || billingStart, customEnd || billingEnd);
+      return rows.filter((r) => inPeriod(r.ts.getTime()));
     }
     const last = rows[rows.length - 1].ts;
     let start: Date;
@@ -54,14 +51,14 @@ export function EnergyPage() {
     else if (bucket === "week") start = startOfWeek(last, { weekStartsOn: 1 });
     else start = startOfMonth(last);
     return rows.filter((r) => r.ts >= start);
-  }, [rows, bucket, customStart, customEnd]);
+  }, [rows, bucket, customStart, customEnd, billingStart, billingEnd]);
 
   const bucketTotals = useMemo(() => {
     let p = 0,
       s = 0,
       o = 0;
     for (const r of filteredByBucket) {
-      const kWh = r.kW * 0.5;
+      const kWh = r.kW * (r.intervalMinutes ?? 30) / 60;
       if (r.tou === "peak") p += kWh;
       else if (r.tou === "standard") s += kWh;
       else o += kWh;
@@ -70,7 +67,7 @@ export function EnergyPage() {
   }, [filteredByBucket]);
 
   const displayTotals =
-    bucket === "period" ? (bucketTotals.totalKWh > 0 ? bucketTotals : totals) : bucketTotals;
+    bucket === "period" && !customStart && !customEnd ? totals : bucketTotals;
 
   // Comparison figures with Eskom Invoice
   const invoicePeakKWh = invoice?.peakKWh ?? 0;

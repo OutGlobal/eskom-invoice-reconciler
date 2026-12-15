@@ -157,6 +157,7 @@ export interface InvoiceExtractionMetadata {
   overall_confidence: number;
   needs_human_review: boolean;
   low_confidence_fields: string[];
+  pages_needing_review?: number[];
   extracted_at: string;
   parser_version: string;
 }

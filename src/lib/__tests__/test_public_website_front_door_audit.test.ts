@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
+import { isPublicAppPath } from "../../lib/publicAppPaths";
 
 describe("Stage 26 — Public Website vs Application Dashboard Separation Audit", () => {
   const indexRoutePath = path.resolve(__dirname, "../../routes/index.tsx");
@@ -59,10 +60,14 @@ describe("Stage 26 — Public Website vs Application Dashboard Separation Audit"
 
   describe("2. Authenticated Application Gating & Containment", () => {
     it("should gate application routes behind AuthGate in the root layout", () => {
-      expect(rootContent).toContain(
-        'const isPublicPage = pathname === "/" || pathname === "/login";',
-      );
-      expect(rootContent).toContain("<AuthGate>");
+      expect(rootContent).toContain("const isPublicPage = isPublicAppPath(pathname);");
+      expect(rootContent).toMatch(/\{isPublicPage \? \([\s\S]*?\) : \(\s*<AuthGate>/);
+      for (const publicPath of ["/", "/login", "/reset-password"]) {
+        expect(isPublicAppPath(publicPath), publicPath).toBe(true);
+      }
+      for (const appPath of ["/dashboard", "/invoices", "/trading", "/reset-password/private", "/unknown"]) {
+        expect(isPublicAppPath(appPath), appPath).toBe(false);
+      }
       expect(rootContent).toContain("<SidebarProvider>");
       expect(rootContent).toContain("<AppSidebar />");
     });

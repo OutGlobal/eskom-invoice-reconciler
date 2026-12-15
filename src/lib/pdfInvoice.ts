@@ -1,3 +1,4 @@
+import { TesseractWorkerPool } from "@/domain/ocr/tesseractWorkerPool";
 import { PdfjsLoader } from "@/domain/intelligence/pdfjsLoader";
 import type {
   InvoiceData,
@@ -15,7 +16,16 @@ interface TextLine {
   confidence: number;
 }
 
+export interface InvoicePageRead {
+  pageNumber: number;
+  text: string;
+  method: "embedded-text" | "ocr" | "unreadable";
+  confidence: number;
+  needsReview: boolean;
+}
+
 interface ExtractedDocumentText {
+  pages?: InvoicePageRead[];
   documentType: "embedded-text" | "scanned-pdf" | "image";
   lines: TextLine[];
   rawText: string;
@@ -92,6 +102,7 @@ export async function extractInvoiceFromPdf(file: File): Promise<{
   chargeLines: Record<string, number>;
   lineItems: InvoiceLineItem[];
   rawText: string;
+  pages: InvoicePageRead[];
 }> {
   let initialText = "";
   try {
@@ -233,7 +244,7 @@ export async function extractInvoiceFromPdf(file: File): Promise<{
   );
   const simMaxDemand = extractField(
     "simultaneousMaximumDemand",
-    /simultaneous\s*max(?:imum)?\s*demand/i,
+    /simultaneous\s*max(?:imum)?\s*demand(?:\s*\(?\s*(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})(?:[\s@T]+\d{1,2}:\d{2}(?::\d{2})?)?\s*\)?)?/i,
     /\b[\d,\s]+\.?\d*/,
     true,
   );
@@ -258,18 +269,23 @@ export async function extractInvoiceFromPdf(file: File): Promise<{
       ? "11 kV"
       : extractField("voltage", /voltage/i, /\b[0-9]+\s*kV\b/);
 
+  const periodDate = /\b(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})\b/;
   const billingPeriod = extractField(
     "billingPeriod",
     /(?:consumption\s*details|billing\s*period)/i,
-    /\b\d{4}[-\/]\d{1,2}[-\/]\d{1,2}\s*(?:-|to)\s*\d{4}[-\/]\d{1,2}[-\/]\d{1,2}\b/,
+    new RegExp(`${periodDate.source}\\s*(?:[-–—]|to)\\s*${periodDate.source}`, "i"),
   );
   let billingPeriodStart = "";
   let billingPeriodEnd = "";
   if (billingPeriod) {
-    const dates = billingPeriod.match(/\d{4}[-\/]\d{1,2}[-\/]\d{1,2}/g);
-    if (dates && dates.length >= 2) {
-      billingPeriodStart = dates[0];
-      billingPeriodEnd = dates[1];
+    const [start, end] = billingPeriod.match(new RegExp(periodDate.source, "g")) ?? [];
+    if (start && end) {
+      const normalizedStart = normalizeInvoicePeriodDate(start);
+      const normalizedEnd = normalizeInvoicePeriodDate(end);
+      if (normalizedStart && normalizedEnd && normalizedStart <= normalizedEnd) {
+        billingPeriodStart = normalizedStart;
+        billingPeriodEnd = normalizedEnd;
+      }
     }
   }
 
@@ -349,8 +365,8 @@ export async function extractInvoiceFromPdf(file: File): Promise<{
       ? (reactivePeak ?? 0) + (reactiveStd ?? 0) + (reactiveOffPeak ?? 0)
       : null;
   const maxDemandKVA =
-    simMaxDemand ??
     demandReading ??
+    simMaxDemand ??
     (demandPeak != null || demandStd != null || demandOffPeak != null
       ? Math.max(demandPeak ?? 0, demandStd ?? 0, demandOffPeak ?? 0)
       : null);
@@ -380,7 +396,7 @@ export async function extractInvoiceFromPdf(file: File): Promise<{
     .reduce((a, b) => a + b.amount, 0);
 
   const explicitTotalMatch = norm.match(
-    /(?:\b(?:total(?:\s+(?:amount\s+due|due|charges?|amount|invoice))?|amount\s+due)\b|\bzar\b)\s*[:=]?\s*(?:zar|r)?\s*([0-9]{1,3}(?:[,\s][0-9]{3})*(?:\.[0-9]{2})|[0-9]+(?:\.[0-9]{2}))/i,
+    /(?:\b(?:total(?:\s+(?:amount\s+due|due|charges?|amount|invoice(?:\s+amount)?))?|amount\s+due)\b|\bzar\b)\s*[:=]?\s*(?:zar|r)?\s*([0-9]{1,3}(?:[,\s][0-9]{3})*(?:\.[0-9]{2})|[0-9]+(?:\.[0-9]{2}))/i,
   );
   // Scanned Eskom invoices may OCR the amount on the line immediately before
   // TOTAL CHARGES because the amount and label occupy different table columns.
@@ -470,6 +486,7 @@ export async function extractInvoiceFromPdf(file: File): Promise<{
 
   const lowConfidenceFields = Object.values(bag.fields).filter((f) => f.needsReview).length;
   const needsReview =
+    (extracted.pages?.some((page) => page.needsReview) ?? file.name.toLowerCase().endsWith(".pdf")) ||
     extracted.confidence < REVIEW_THRESHOLD ||
     lowConfidenceFields > 0 ||
     totalValidation === "review";
@@ -546,6 +563,7 @@ export async function extractInvoiceFromPdf(file: File): Promise<{
       },
       fields: bag.fields,
       rawTextPreview: fullText.slice(0, 20000),
+      pageCoverage: extracted.pages?.map(({ text, ...coverage }) => coverage),
     },
     normalizedJson,
   };
@@ -569,7 +587,7 @@ export async function extractInvoiceFromPdf(file: File): Promise<{
     [CHARGE_LABELS.totalInvoice]: invoiceTotal,
   };
 
-  return { invoice, chargeLines, lineItems, rawText: fullText.slice(0, 20000) };
+  return { invoice, chargeLines, lineItems, rawText: fullText.slice(0, 20000), pages: extracted.pages ?? [] };
 }
 
 /**
@@ -638,115 +656,116 @@ async function extractTextFromInvoiceFile(file: File): Promise<ExtractedDocument
   }
 
   const doc = await PdfjsLoader.loadDocumentWithTimeout(
-    new Uint8Array(await file.arrayBuffer()),
+    new Uint8Array(await file.arrayBuffer()), 15_000, true,
   );
-  const embeddedLines: TextLine[] = [];
+  const { OPS } = await PdfjsLoader.getPdfjs();
+  const pages: InvoicePageRead[] = [];
+  const lines: TextLine[] = [];
 
   try {
-    for (let i = 1; i <= doc.numPages; i++) {
-      const page = await doc.getPage(i);
-      const content = await page.getTextContent();
-      const items = content.items as Array<{ str: string; transform: number[] }>;
-
-      // 5.5px Vertical Line Clustering for PDF.js text items
-      const itemsWithPos = items
-        .filter((it) => "str" in it && it.str?.trim() && it.transform && it.transform.length >= 6)
-        .map((it) => ({
-          x: it.transform[4],
-          y: it.transform[5],
-          s: it.str,
-        }))
-        .sort((a, b) => b.y - a.y); // top to bottom
-
-      const lineBuckets: Array<{ y: number; items: Array<{ x: number; s: string }> }> = [];
-
-      for (const item of itemsWithPos) {
-        const existingLine = lineBuckets.find((b) => Math.abs(b.y - item.y) <= 5.5);
-        if (existingLine) {
-          existingLine.items.push({ x: item.x, s: item.s });
-        } else {
-          lineBuckets.push({ y: item.y, items: [{ x: item.x, s: item.s }] });
+    for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber++) {
+      let text = "";
+      let method: InvoicePageRead["method"] = "unreadable";
+      let confidence = 0;
+      let needsReview = true;
+      try {
+        const page = await doc.getPage(pageNumber);
+        try {
+          const content = await page.getTextContent();
+          const positions = (content.items as Array<{ str?: string; transform?: number[] }>)
+            .flatMap(({ str, transform }) => str?.trim() && transform?.length === 6
+              ? [{ x: transform[4], y: transform[5], text: str }] : [])
+            .sort((a, b) => b.y - a.y);
+          const buckets: Array<{ y: number; items: typeof positions }> = [];
+          for (const item of positions) {
+            const bucket = buckets.find(({ y }) => Math.abs(y - item.y) <= 5.5);
+            if (bucket) bucket.items.push(item);
+            else buckets.push({ y: item.y, items: [item] });
+          }
+          text = buckets.map(({ items }) => items.sort((a, b) => a.x - b.x)
+            .map((item) => item.text).join(" ").replace(/\s+/g, " ").trim()).join("\n");
+        } catch {
+          // A broken text layer does not prevent trying the rendered page.
         }
+
+        const readableText = Boolean(text.trim()) && !isGarbledOrScrambledText(text);
+        if (readableText) {
+          method = "embedded-text";
+          confidence = 100;
+        }
+        let hasLargeImage = false;
+        if (readableText) {
+          try {
+            const viewport = page.getViewport({ scale: 1 });
+            const ops = await page.getOperatorList();
+            const determinants: number[] = [];
+            let determinant = 1;
+            let paintedArea = 0;
+            for (let i = 0; i < ops.fnArray.length; i++) {
+              const op = ops.fnArray[i];
+              const a = ops.argsArray[i];
+              if (op === OPS.save) determinants.push(determinant);
+              else if (op === OPS.restore) determinant = determinants.pop() ?? 1;
+              else if (op === OPS.transform && a?.length >= 4) {
+                determinant *= a[0] * a[3] - a[1] * a[2];
+              } else if (op === OPS.paintImageXObject || op === OPS.paintInlineImageXObject) {
+                paintedArea += Math.abs(determinant);
+              }
+            }
+            // Logos are common. A substantial bitmap may conceal a scanned table beneath a readable header.
+            hasLargeImage = paintedArea >= viewport.width * viewport.height * 0.25;
+          } catch {
+            // An uninspectable image layer is not evidence the page is complete.
+            hasLargeImage = true;
+          }
+        }
+
+        if (!readableText || hasLargeImage) {
+          const baseViewport = page.getViewport({ scale: 1 });
+          const scale = Math.min(300 / 72, 3400 / Math.max(baseViewport.width, baseViewport.height));
+          const viewport = page.getViewport({ scale });
+          const width = Math.ceil(viewport.width);
+          const height = Math.ceil(viewport.height);
+          const factory = doc.canvasFactory;
+          const surface = factory.create(width, height);
+          try {
+            await page.render({ canvas: surface.canvas, canvasContext: surface.context, viewport, background: "#ffffff" }).promise;
+            const pixels = surface.context.getImageData(0, 0, width, height).data;
+            const result = await TesseractWorkerPool.recognizeImage(pixels, width, height, pageNumber, { timeoutMs: 30_000 });
+            const recognized = result.fullText.trim();
+            const ocrConfidence = clampConfidence(result.averageConfidence);
+            if (recognized && !isGarbledOrScrambledText(recognized) &&
+                (!readableText || recognized.length >= text.length)) {
+              text = recognized;
+              method = "ocr";
+              confidence = ocrConfidence;
+              needsReview = ocrConfidence < REVIEW_THRESHOLD;
+            }
+          } finally {
+            factory.destroy(surface);
+          }
+        } else {
+          needsReview = false;
+        }
+      } catch {
+        // Preserve the status for this page and continue with later pages.
       }
-
-      for (const bucket of lineBuckets) {
-        const text = bucket.items
-          .sort((a, b) => a.x - b.x)
-          .map((p) => p.s)
-          .join(" ")
-          .replace(/\s+/g, " ")
-          .trim();
-        if (text) embeddedLines.push({ text, confidence: 100 });
+      if (method === "unreadable") text = "";
+      pages.push({ pageNumber, text, method, confidence, needsReview });
+      for (const line of text.split(/\r?\n/)) {
+        if (line.trim()) lines.push({ text: line, confidence });
       }
-    }
-
-
-    const embeddedText = embeddedLines.map((l) => l.text).join("\n");
-
-    // EMBEDDED TEXT FIRST POLICY:
-    // If the PDF has authentic embedded digital text (not garbled scanner fonts), prefer it directly.
-    if (embeddedLines.length >= 3 && !isGarbledOrScrambledText(embeddedText)) {
-      return {
-        documentType: "embedded-text",
-        lines: embeddedLines,
-        rawText: embeddedText,
-        confidence: 100,
-      };
-    }
-
-    // If minimal or no embedded text, attempt OCR on scanned pages with graceful fallback
-    let ocr: { lines: TextLine[]; rawText: string; confidence: number } = {
-      lines: [],
-      rawText: "",
-      confidence: 0,
-    };
-    try {
-      ocr = await ocrScannedPdf(doc);
-    } catch (ocrErr) {
-      console.warn("OCR raster fallback unavailable, continuing with embedded lines:", ocrErr);
-    }
-
-    const mergedLines = [...embeddedLines, ...ocr.lines];
-    if (mergedLines.length === 0 && embeddedLines.length > 0) {
-      return {
-        documentType: "embedded-text",
-        lines: embeddedLines,
-        rawText: embeddedText,
-        confidence: 95,
-      };
     }
     return {
-      documentType: ocr.lines.length ? "scanned-pdf" : "embedded-text",
-      lines: mergedLines.length > 0 ? mergedLines : embeddedLines,
-      rawText: ocr.rawText ? `${embeddedText}\n${ocr.rawText}`.trim() : embeddedText,
-      confidence: ocr.confidence || (embeddedLines.length ? 95 : 0),
+      documentType: pages.some(({ method }) => method !== "embedded-text") ? "scanned-pdf" : "embedded-text",
+      pages,
+      lines,
+      rawText: lines.map((line) => line.text).join("\n"),
+      confidence: pages.reduce((sum, page) => sum + page.confidence, 0) / Math.max(1, pages.length),
     };
   } finally {
-    // PDFDocumentProxy owns its lifecycle; loadingTask is not exposed by PDF.js.
-    await doc.destroy().catch(() => undefined);
+    await doc.loadingTask.destroy().catch(() => undefined);
   }
-}
-
-async function ocrScannedPdf(doc: {
-  numPages: number;
-  getPage: (pageNumber: number) => Promise<any>;
-}): Promise<{ lines: TextLine[]; rawText: string; confidence: number }> {
-  const canvases: HTMLCanvasElement[] = [];
-  for (let i = 1; i <= doc.numPages; i++) {
-    const page = await doc.getPage(i);
-    const viewport = page.getViewport({ scale: 2.5 });
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.ceil(viewport.width);
-    canvas.height = Math.ceil(viewport.height);
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    if (!ctx) continue;
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    await page.render({ canvasContext: ctx, canvas, viewport }).promise;
-    enhanceForOcr(ctx, canvas.width, canvas.height);
-    canvases.push(canvas);
-  }
-  return ocrCanvases(canvases);
 }
 
 async function ocrImageFile(file: File) {
@@ -1135,6 +1154,14 @@ function inferTariff(norm: string) {
       "Businessrate",
     ].find((k) => new RegExp(k, "i").test(norm)) || ""
   );
+}
+
+function normalizeInvoicePeriodDate(value: string): string {
+  const parts = value.split(/[-/]/);
+  const [year, month, day] = parts[0].length === 4 ? parts : [parts[2], parts[1], parts[0]];
+  const iso = `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+  const date = new Date(`${iso}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === iso ? iso : "";
 }
 
 function parseNum(s: string | undefined): number {

@@ -131,7 +131,7 @@ export class InvoiceStorageService {
       typeof content === "string" ? encoder.encode(content) : (content as BufferSource);
 
     if (!globalThis.crypto?.subtle) {
-      throw new Error("Secure SHA-256 hashing requires Web Crypto (HTTPS or localhost).");
+      throw new Error("Secure SHA-256 hashing requires Web Crypto in a trusted context.");
     }
     const hashBuffer = await globalThis.crypto.subtle.digest("SHA-256", data);
     return Array.from(new Uint8Array(hashBuffer), (byte) => byte.toString(16).padStart(2, "0")).join("");

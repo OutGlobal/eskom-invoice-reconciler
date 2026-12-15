@@ -56,11 +56,11 @@ import { DataLineageModal } from "./DataLineageModal";
 
 interface EneraReconciliationViewProps {
   payload: AuthoritativeReconciliationPayload;
+  meterRows: ReturnType<typeof useApp.getState>["rows"];
 }
 
-export const EneraReconciliationView: React.FC<EneraReconciliationViewProps> = ({ payload }) => {
+export const EneraReconciliationView: React.FC<EneraReconciliationViewProps> = ({ payload, meterRows }) => {
   const activeInvoice = useApp((s) => s.invoice);
-  const meterRows = useApp((s) => s.rows);
 
   const [selectedDeterminantForLineage, setSelectedDeterminantForLineage] =
     useState<DeterminantComparisonItem | null>(null);
