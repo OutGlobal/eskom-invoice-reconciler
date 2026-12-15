@@ -16,71 +16,56 @@ import {
 } from "lucide-react";
 import { format } from "date-fns";
 import { useApp } from "@/lib/store";
-import { computeTotals } from "@/lib/reconciliation";
+import type { AutoReconciliationOutcome } from "@/domain/reconciliation/autoReconciliationRunner";
 import { NUM } from "@/components/dashboard/parts";
 
 interface StatutoryReconciliationWorkbenchProps {
   nmdOverride?: number;
+  outcome: AutoReconciliationOutcome;
 }
 
 export function StatutoryReconciliationWorkbench({
   nmdOverride,
+  outcome,
 }: StatutoryReconciliationWorkbenchProps) {
   const activeInvoice = useApp((s) => s.invoice);
-  const rows = useApp((s) => s.rows);
-  const tariff = useApp((s) => s.tariff);
-
-  const nmd = nmdOverride || activeInvoice?.nmd || 0;
-
-  // Compute telemetry totals
-  const totals = useMemo(() => {
-    return computeTotals(rows, nmd);
-  }, [rows, nmd]);
-
-  // Zero Fabrication Policy: when interval telemetry is absent, do not copy invoice figures.
-  const telemetryAvailable = rows && rows.length > 0;
-
-  const peakKWh = telemetryAvailable ? totals.peakKWh : 0;
-  const standardKWh = telemetryAvailable ? totals.standardKWh : 0;
-  const offPeakKWh = telemetryAvailable ? totals.offPeakKWh : 0;
-  const totalKWh = telemetryAvailable ? totals.totalKWh : 0;
-
-  const simMaxDemandKVA = telemetryAvailable ? totals.maxDemandKVA : 0;
-  const simMaxDemandAt = totals.maxDemandAt;
-
-  const txRate = tariff.transmissionNetwork;
-  const distRate = tariff.networkCapacity;
-  const genRate = tariff.generationCapacity;
-  const demandRate = tariff.networkDemand;
-
-  // Energy rates determined dynamically by billing season (High Season = June..August in SA)
-  const startMonth = activeInvoice?.billingPeriodStart
-    ? new Date(activeInvoice.billingPeriodStart).getUTCMonth() + 1
-    : 1;
+  const nmd = nmdOverride ?? activeInvoice?.nmd ?? 0;
+  const totals = outcome.totals;
+  const rows = outcome.rows ?? [];
+  const telemetryAvailable = rows.length > 0;
+  const peakKWh = totals?.peakKWh ?? 0;
+  const standardKWh = totals?.standardKWh ?? 0;
+  const offPeakKWh = totals?.offPeakKWh ?? 0;
+  const totalKWh = totals?.totalKWh ?? 0;
+  const simMaxDemandKVA = totals?.maxDemandKVA ?? 0;
+  const simMaxDemandAt = totals?.maxDemandAt ?? null;
+  const amount = (label: string) => outcome.charges?.find((charge) => charge.label === label)?.amount ?? 0;
+  const rate = (label: string) => {
+    const line = outcome.charges?.find((charge) => charge.label === label);
+    return line && line.quantity > 0 ? line.amount / line.quantity : 0;
+  };
+  const txRate = rate("Transmission Network Charge");
+  const distRate = rate("Distribution Network Capacity Charge");
+  const genRate = rate("Generation Capacity Charge");
+  const demandRate = rate("Network Demand Charge");
+  const peakRate = rate("Peak Energy");
+  const stdRate = rate("Standard Energy");
+  const offPeakRate = rate("Off-Peak Energy");
+  const ancillaryRate = rate("Ancillary Service Charge");
+  const legacyRate = rate("Legacy Charge");
+  const affordRate = rate("Affordability Subsidy");
+  const electRate = rate("Electrification & Rural Subsidy");
+  const startMonth = activeInvoice?.billingPeriodStart ? Number(activeInvoice.billingPeriodStart.slice(5, 7)) : 0;
   const isHighSeason = startMonth >= 6 && startMonth <= 8;
-
-  const peakRate = (isHighSeason ? tariff.energy.high.peak : tariff.energy.low.peak) / 100;
-  const stdRate = (isHighSeason ? tariff.energy.high.standard : tariff.energy.low.standard) / 100;
-  const offPeakRate = (isHighSeason ? tariff.energy.high.offPeak : tariff.energy.low.offPeak) / 100;
-
-  // Subsidies rates (c/kWh -> R/kWh)
-  const ancillaryRate = tariff.ancillary / 100;
-  const legacyRate = tariff.legacy / 100;
-  const affordRate = tariff.affordability / 100;
-  const electRate = tariff.electrification / 100;
-
-  // -------------------------------------------------------------------------
-  // 2.a: Capacity Charges (Notified Maximum Demand Basis)
-  // -------------------------------------------------------------------------
-  const calcTxNetwork = nmd * txRate;
+  const calcTxNetwork = amount("Transmission Network Charge");
   const invTxNetwork = activeInvoice?.transmissionNetworkCharge || 0;
   const diffTxNetwork = calcTxNetwork - invTxNetwork;
 
-  const calcNetworkCap = nmd * distRate;
+  const calcNetworkCap = amount("Distribution Network Capacity Charge");
   const invNetworkCap = activeInvoice?.networkCapacityCharge || 0;
   const diffNetworkCap = calcNetworkCap - invNetworkCap;
 
-  const calcGenCap = nmd * genRate;
+  const calcGenCap = amount("Generation Capacity Charge");
   const invGenCap = activeInvoice?.generationCapacityCharge || 0;
   const diffGenCap = calcGenCap - invGenCap;
 
@@ -91,15 +76,15 @@ export function StatutoryReconciliationWorkbench({
   // -------------------------------------------------------------------------
   // 2.b: TOU Energy Charges (Standard, Peak, Off-Peak)
   // -------------------------------------------------------------------------
-  const calcPeakEnergy = peakKWh * peakRate;
+  const calcPeakEnergy = amount("Peak Energy");
   const invPeakEnergy = activeInvoice?.peakEnergyCharge || 0;
   const diffPeakEnergy = calcPeakEnergy - invPeakEnergy;
 
-  const calcStdEnergy = standardKWh * stdRate;
+  const calcStdEnergy = amount("Standard Energy");
   const invStdEnergy = activeInvoice?.standardEnergyCharge || 0;
   const diffStdEnergy = calcStdEnergy - invStdEnergy;
 
-  const calcOffPeakEnergy = offPeakKWh * offPeakRate;
+  const calcOffPeakEnergy = amount("Off-Peak Energy");
   const invOffPeakEnergy = activeInvoice?.offPeakEnergyCharge || 0;
   const diffOffPeakEnergy = calcOffPeakEnergy - invOffPeakEnergy;
 
@@ -110,19 +95,19 @@ export function StatutoryReconciliationWorkbench({
   // -------------------------------------------------------------------------
   // 2.c: Monthly Subsidies & Levies on Total kWh (MUST NOT be copied from Eskom)
   // -------------------------------------------------------------------------
-  const calcAncillary = totalKWh * ancillaryRate;
+  const calcAncillary = amount("Ancillary Service Charge");
   const invAncillary = activeInvoice?.ancillary || 0;
   const diffAncillary = calcAncillary - invAncillary;
 
-  const calcLegacy = totalKWh * legacyRate;
+  const calcLegacy = amount("Legacy Charge");
   const invLegacy = activeInvoice?.legacy || 0;
   const diffLegacy = calcLegacy - invLegacy;
 
-  const calcAfford = totalKWh * affordRate;
+  const calcAfford = amount("Affordability Subsidy");
   const invAfford = activeInvoice?.affordability || 0;
   const diffAfford = calcAfford - invAfford;
 
-  const calcElect = totalKWh * electRate;
+  const calcElect = amount("Electrification & Rural Subsidy");
   const invElect = activeInvoice?.electrification || 0;
   const diffElect = calcElect - invElect;
 
@@ -133,7 +118,7 @@ export function StatutoryReconciliationWorkbench({
   // -------------------------------------------------------------------------
   // 2.d: Network Demand Charge (Simultaneous Maximum Demand Basis)
   // -------------------------------------------------------------------------
-  const calcNetworkDemand = simMaxDemandKVA * demandRate;
+  const calcNetworkDemand = amount("Network Demand Charge");
   const invBilledDemandKVA =
     activeInvoice?.simMaxDemand ||
     activeInvoice?.maxDemandKVA ||
@@ -146,39 +131,26 @@ export function StatutoryReconciliationWorkbench({
   const demandMatches = Math.abs(demandKvaDiff) < 0.5;
 
   // Fixed & Service charges
-  const calcAdmin = activeInvoice?.administrationCharge || 0;
+  const calcAdmin = amount("Administration Charge");
   const invAdmin = activeInvoice?.administrationCharge || 0;
 
-  const calcService = activeInvoice?.serviceCharge || 0;
+  const calcService = amount("Service Charge");
   const invService = activeInvoice?.serviceCharge || 0;
 
-  const calcConnection = activeInvoice?.connectionCharge || 0;
+  const calcConnection = amount("Connection Charge");
   const invConnection = activeInvoice?.connectionCharge || 0;
 
   // Grand Settlement Totals
-  const grandCalcExVat =
-    subtotalCapCalc +
-    subtotalEnergyCalc +
-    subtotalSubsidyCalc +
-    calcNetworkDemand +
-    calcAdmin +
-    calcService +
-    calcConnection;
-
-  const grandInvExVat =
-    subtotalCapInv +
-    subtotalEnergyInv +
-    subtotalSubsidyInv +
-    invNetworkDemand +
-    invAdmin +
-    invService +
-    invConnection;
-
+  const grandCalcExVat = outcome.payload?.pricing?.subtotal_ex_vat.toNumber() ?? 0;
+  const grandInvExVat = outcome.payload?.billed_total_zar.toNumber() != null
+    ? outcome.payload.billed_total_zar.toNumber() - (activeInvoice?.vat ?? 0)
+    : 0;
   const grandDiffExVat = grandCalcExVat - grandInvExVat;
 
   const formatZAR = (n: number) => `R ${NUM(n)}`;
 
   const renderDiffBadge = (diff: number) => {
+    if (!outcome.settlementReady) return <span className="text-xs text-amber-600">Indicative</span>;
     if (Math.abs(diff) < 1.0) {
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono font-medium bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
@@ -592,12 +564,12 @@ export function StatutoryReconciliationWorkbench({
                 <td className="p-3 font-medium">
                   <div className="text-amber-500 font-semibold">Peak Active Energy</div>
                   <div className="text-[10px] text-muted-foreground font-mono">
-                    Weekdays 07:00-10:00 & 18:00-20:00
+                    Mapped using the selected tariff schedule.
                   </div>
                 </td>
                 <td className="p-3 font-mono text-right">{NUM(peakKWh)} kWh</td>
                 <td className="p-3 font-mono text-right">
-                  {tariff.energy.low.peak} c/kWh{" "}
+                  {(peakRate * 100).toFixed(2)} c/kWh{" "}
                   <span className="text-[10px] text-muted-foreground">
                     (R {peakRate.toFixed(4)})
                   </span>
@@ -615,12 +587,12 @@ export function StatutoryReconciliationWorkbench({
                 <td className="p-3 font-medium">
                   <div className="text-blue-500 font-semibold">Standard Active Energy</div>
                   <div className="text-[10px] text-muted-foreground font-mono">
-                    Weekdays 06:00-07:00, 10:00-18:00, 20:00-22:00
+                    Mapped using the selected tariff schedule.
                   </div>
                 </td>
                 <td className="p-3 font-mono text-right">{NUM(standardKWh)} kWh</td>
                 <td className="p-3 font-mono text-right">
-                  {tariff.energy.low.standard} c/kWh{" "}
+                  {(stdRate * 100).toFixed(2)} c/kWh{" "}
                   <span className="text-[10px] text-muted-foreground">
                     (R {stdRate.toFixed(4)})
                   </span>
@@ -638,12 +610,12 @@ export function StatutoryReconciliationWorkbench({
                 <td className="p-3 font-medium">
                   <div className="text-emerald-500 font-semibold">Off-Peak Active Energy</div>
                   <div className="text-[10px] text-muted-foreground font-mono">
-                    Nights 22:00-06:00 & All Weekend / Holidays
+                    Mapped using the selected tariff schedule.
                   </div>
                 </td>
                 <td className="p-3 font-mono text-right">{NUM(offPeakKWh)} kWh</td>
                 <td className="p-3 font-mono text-right">
-                  {tariff.energy.low.offPeak} c/kWh{" "}
+                  {(offPeakRate * 100).toFixed(2)} c/kWh{" "}
                   <span className="text-[10px] text-muted-foreground">
                     (R {offPeakRate.toFixed(4)})
                   </span>
@@ -723,7 +695,7 @@ export function StatutoryReconciliationWorkbench({
                 </td>
                 <td className="p-3 font-mono text-right">{NUM(totalKWh)} kWh</td>
                 <td className="p-3 font-mono text-right">
-                  {tariff.ancillary} c/kWh{" "}
+                  {(ancillaryRate * 100).toFixed(2)} c/kWh{" "}
                   <span className="text-[10px] text-muted-foreground">
                     (R {ancillaryRate.toFixed(4)})
                   </span>
@@ -746,7 +718,7 @@ export function StatutoryReconciliationWorkbench({
                 </td>
                 <td className="p-3 font-mono text-right">{NUM(totalKWh)} kWh</td>
                 <td className="p-3 font-mono text-right">
-                  {tariff.legacy} c/kWh{" "}
+                  {(legacyRate * 100).toFixed(2)} c/kWh{" "}
                   <span className="text-[10px] text-muted-foreground">
                     (R {legacyRate.toFixed(4)})
                   </span>
@@ -767,7 +739,7 @@ export function StatutoryReconciliationWorkbench({
                 </td>
                 <td className="p-3 font-mono text-right">{NUM(totalKWh)} kWh</td>
                 <td className="p-3 font-mono text-right">
-                  {tariff.affordability} c/kWh{" "}
+                  {(affordRate * 100).toFixed(2)} c/kWh{" "}
                   <span className="text-[10px] text-muted-foreground">
                     (R {affordRate.toFixed(4)})
                   </span>
@@ -788,12 +760,12 @@ export function StatutoryReconciliationWorkbench({
                     </span>
                   </div>
                   <div className="text-[10px] text-muted-foreground font-mono">
-                    Mandatory formula: Month kWh × 4.94 c/kWh (MUST NOT BE COPIED FROM ESKOM)
+                    Uses the applicable levy rate from the selected tariff.
                   </div>
                 </td>
                 <td className="p-3 font-mono text-right">{NUM(totalKWh)} kWh</td>
                 <td className="p-3 font-mono text-right">
-                  {tariff.electrification} c/kWh{" "}
+                  {(electRate * 100).toFixed(2)} c/kWh{" "}
                   <span className="text-[10px] text-muted-foreground">
                     (R {electRate.toFixed(4)})
                   </span>
@@ -810,10 +782,10 @@ export function StatutoryReconciliationWorkbench({
                 <td className="p-3 font-mono text-right">{NUM(totalKWh)} kWh</td>
                 <td className="p-3 font-mono text-right">
                   {(
-                    tariff.ancillary +
-                    tariff.legacy +
-                    tariff.affordability +
-                    tariff.electrification
+                    ancillaryRate * 100 +
+                    legacyRate * 100 +
+                    affordRate * 100 +
+                    electRate * 100
                   ).toFixed(2)}{" "}
                   c/kWh
                 </td>

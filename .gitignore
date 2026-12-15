@@ -54,3 +54,6 @@ plugins/
 *.traineddata
 *.xlsx
 
+
+# Generated from the locked PDF.js package at dev/build time
+/public/pdfjs/

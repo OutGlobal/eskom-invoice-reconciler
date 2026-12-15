@@ -16,7 +16,7 @@ export class HashChainEngine {
     const text = typeof input === "string" ? input : JSON.stringify(input);
 
     if (!globalThis.crypto?.subtle) {
-      throw new Error("Audit integrity requires secure SHA-256 hashing (HTTPS or localhost).");
+      throw new Error("Audit integrity requires secure SHA-256 hashing in a trusted context.");
     }
     const hashBuffer = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
     return Array.from(new Uint8Array(hashBuffer), (byte) => byte.toString(16).padStart(2, "0")).join("");

@@ -572,6 +572,7 @@ export interface CalculationAuditStep {
 export interface DeterministicCalculationInput {
   billing_start: string; // YYYY-MM-DD
   billing_end: string; // YYYY-MM-DD
+  seasonal_energy_kwh?: Record<string, { total: Decimal; peak: Decimal; standard: Decimal; off_peak: Decimal }>;
   meter_id?: string;
   account_number?: string;
   connection_count?: number; // Requirement 14 (default 1)

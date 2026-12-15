@@ -35,8 +35,10 @@ export class PdfInvoiceAdapter implements ILayoutAdapter {
 
     let pdfRes: any = null;
     let usedAiVision = false;
+    let originalPages: Awaited<ReturnType<typeof extractInvoiceFromPdf>>["pages"] = [];
     try {
       pdfRes = await extractInvoiceFromPdf(file);
+      originalPages = pdfRes.pages;
     } catch (error) {
       console.error("Primary PDF invoice extraction failed:", error);
       ambiguityReasons.push(`Primary PDF extraction: ${error instanceof Error ? error.message : String(error)}`);
@@ -258,8 +260,8 @@ export class PdfInvoiceAdapter implements ILayoutAdapter {
       billingEnd: inv?.billingPeriodEnd || undefined,
       invoiceDate: inv?.billingDate || new Date().toISOString().substring(0, 10),
       dueDate: inv?.dueDate || undefined,
-      tariff: inv?.tariffName || "Megaflex Non-Local Authority",
-      voltage: inv?.voltage || "132 kV",
+      tariff: inv?.tariffName || "",
+      voltage: inv?.voltage || "",
       openingReading,
       closingReading,
       notifiedMaximumDemand: parseOptionalNumber(inv?.nmd),
@@ -373,7 +375,11 @@ export class PdfInvoiceAdapter implements ILayoutAdapter {
     extractedFields.missingFields = missingFields;
 
     let confidenceScore = pdfRes ? 0.95 : 0.85;
-    let needsHumanReview = usedAiVision;
+    const pagesToReview = originalPages.filter((page) => page.needsReview).map((page) => page.pageNumber);
+    const coverageUnknown = originalPages.length === 0;
+    let needsHumanReview = usedAiVision || pagesToReview.length > 0 || coverageUnknown;
+    if (pagesToReview.length) ambiguityReasons.push(`Check PDF page(s) ${pagesToReview.join(", ")} against the original invoice.`);
+    if (coverageUnknown) ambiguityReasons.push("The PDF page count and text coverage could not be verified.");
 
     // Ambiguity & Low Confidence Checks
     if (!extractedFields.totalInvoice || extractedFields.totalInvoice <= 0) {
@@ -390,14 +396,14 @@ export class PdfInvoiceAdapter implements ILayoutAdapter {
       });
     }
 
-    const pageCount = pdfRes?.pageCount || pdfRes?.numPages || (pdfRes?.pages ? pdfRes.pages.length : 1);
+    const pageCount = originalPages.length || pdfRes?.pageCount || pdfRes?.numPages || (pdfRes?.pages ? pdfRes.pages.length : 1);
 
     return {
       success: true,
       documentType: "INVOICE_PDF",
       pageCount,
       extractedFields,
-      rawTextPreview: (usedAiVision ? pdfRes.rawText : inv?.source) || `Invoice No: ${extractedFields.accountNumber}`,
+      rawTextPreview: pdfRes?.rawText || `Invoice No: ${extractedFields.accountNumber}`,
       confidenceScore,
       needsHumanReview,
       ambiguityReasons,

@@ -1,3 +1,4 @@
+import { runAutomaticReconciliation } from "./autoReconciliationRunner";
 import { billingPeriodWindow } from "./billingPeriodWindow";
 /**
  * ENERA AUTOMATIC PROCESSING PIPELINE (REQUIREMENTS 29, 30, 31)
@@ -234,80 +235,23 @@ export class AutomaticProcessingPipeline {
       };
     }
 
-    const inPeriod = billingPeriodWindow(bStart, bEnd);
-    const intervalsToProcess = activeIntervals.filter((row) => inPeriod(row.ts.getTime()));
-    if (!intervalsToProcess.length) {
+    await TariffStorageService.hydrateFromLocal();
+    const outcome = runAutomaticReconciliation(invoice, activeIntervals, tolerance);
+    if (!outcome.payload || !outcome.rows || !outcome.totals) {
       return {
         ...this.buildAwaitingResult({
           jobId,
-          status: "AWAITING_AMR_DATA",
-          message: "No interval measurements overlap this invoice billing period.",
-          invoiceId,
-          meterId,
-          billingPeriod: { start: bStart, end: bEnd },
+          status: outcome.status === "AWAITING_TARIFF" ? "AWAITING_TARIFF" :
+            outcome.status === "AWAITING_METER_DATA" ? "AWAITING_AMR_DATA" :
+            outcome.status === "FAILED" ? "FAILED" : "AWAITING_INVOICE_VALIDATION",
+          message: outcome.message, invoiceId, meterId, billingPeriod: { start: bStart, end: bEnd },
         }),
         matchingResult,
       };
     }
+    const intervalsToProcess = outcome.rows;
     const totalIntervals = intervalsToProcess.length;
-
-    let tariffVersion = await TariffInterface.getApplicableTariff(
-      invoice.accountNumber || (invoice as any).id || invoiceId,
-      invoice.meterNumber || "",
-      { start: bStart, end: bEnd },
-    );
-
-    if (!tariffVersion) {
-      tariffVersion =
-        (invoice.tariffName
-          ? TariffStorageService.getVersionForDate(invoice.tariffName, bStart)
-          : null) || TariffStorageService.getAnyVersionForDate(bStart);
-    }
-
-    if (!tariffVersion) {
-      const query = (invoice.tariffName || "").toLowerCase().trim();
-      const targetIso = bStart || new Date().toISOString().substring(0, 10);
-      if (query) {
-        tariffVersion =
-          ALL_PRODUCTION_TARIFF_FIXTURES.find((v) => {
-            const code = v.header.tariff_code.toLowerCase();
-            const name = v.header.tariff_name.toLowerCase();
-            const family = v.header.tariff_family.toLowerCase();
-            const matches =
-              code.includes(query) ||
-              name.includes(query) ||
-              family.includes(query) ||
-              query.includes(family);
-            if (!matches) return false;
-            const eff = v.header.effective_date;
-            const exp = v.header.expiry_date || "2099-12-31";
-            return targetIso >= eff && targetIso <= exp;
-          }) || null;
-      }
-      if (!tariffVersion) {
-        tariffVersion =
-          ALL_PRODUCTION_TARIFF_FIXTURES.find((v) => {
-            const eff = v.header.effective_date;
-            const exp = v.header.expiry_date || "2099-12-31";
-            return targetIso >= eff && targetIso <= exp;
-          }) ||
-          ALL_PRODUCTION_TARIFF_FIXTURES.find((v) => v.header.tariff_family === "megaflex") ||
-          null;
-      }
-    }
-
-    if (!tariffVersion) {
-      return this.buildAwaitingResult({
-        jobId,
-        status: "FAILED",
-        message: "Upload an applicable tariff document before reconciliation.",
-        invoiceId,
-        meterId,
-        billingPeriod: { start: bStart, end: bEnd },
-      });
-    }
-
-    const tariffVerId = `${tariffVersion.header.tariff_code}_${tariffVersion.header.version}`;
+    const tariffVerId = outcome.payload.tariff_version_id;
 
     // ------------------------------------------------------------------------
     // STAGE 3: CREATE RECONCILIATION JOB & IDEMPOTENCY CHECK (REQUIREMENT 31)
@@ -416,66 +360,18 @@ export class AutomaticProcessingPipeline {
     const exceptions: ReconciliationException[] = [];
 
     try {
-      totals = computeTotals(intervalsToProcess, invoice.nmd || 0);
-
-      for (const r of intervalsToProcess) {
-        if ((r as any).kVAR !== undefined) {
-          totalReactiveKvarh = totalReactiveKvarh.plus(new Decimal((r as any).kVAR || 0).mul(0.5));
-        } else if ((r as any).kvarh !== undefined) {
-          totalReactiveKvarh = totalReactiveKvarh.plus(new Decimal((r as any).kvarh || 0));
-        }
-      }
-
-      const pfRecord = PowerFactorEngine.calculatePowerFactor({
-        kWh: totals.totalKWh,
-        kVArh: totalReactiveKvarh,
-      });
-      derivedVectorPf = pfRecord.calculated_pf;
-
-      const reconInput: AuthoritativeReconciliationInput = {
+      totals = outcome.totals;
+      const reactive = outcome.payload.determinant_comparisons.find((item) => item.determinant_code === "REACTIVE_ENERGY_KVARH");
+      totalReactiveKvarh = reactive?.calculated_value ?? new Decimal(0);
+      derivedVectorPf = PowerFactorEngine.calculatePowerFactor({ kWh: totals.totalKWh, kVArh: totalReactiveKvarh }).calculated_pf;
+      reconciliationPayload = {
+        ...outcome.payload,
         run_id: deterministicRunId,
-        calculation_engine_version: calculationEngineVersion,
         tenant_id: organisationId,
-        invoice_id: invoiceId,
-        invoice_number: invoiceId,
-        account_number: invoice.accountNumber || "UNKNOWN",
-        billing_start: bStart,
-        billing_end: bEnd,
-        tariff_version: tariffVersion,
-
-        // Billed Data from Validated Invoice
-        billed_peak_kwh: new Decimal(invoice.peakKWh || 0),
-        billed_standard_kwh: new Decimal(invoice.standardKWh || 0),
-        billed_off_peak_kwh: new Decimal(invoice.offPeakKWh || 0),
-        billed_total_kwh: new Decimal(invoice.totalKWh || 0),
-        billed_maximum_demand_kva: new Decimal(invoice.maxDemandKVA || 0),
-        billed_ratcheted_demand_kva: new Decimal(invoice.maxDemandKVA || 0),
-        billed_reactive_energy_kvarh: new Decimal(invoice.reactive || 0),
-        billed_energy_charges_zar: new Decimal(
-          (invoice.peakEnergyCharge || 0) +
-            (invoice.standardEnergyCharge || 0) +
-            (invoice.offPeakEnergyCharge || 0),
-        ),
-        billed_demand_charges_zar: new Decimal(invoice.networkDemandCharge || 0),
-        billed_network_charges_zar: new Decimal(
-          (invoice.transmissionNetworkCharge || 0) + (invoice.networkCapacityCharge || 0),
-        ),
-        billed_service_charges_zar: new Decimal(invoice.serviceCharge || 0),
-        billed_ancillary_charges_zar: new Decimal(invoice.ancillary || 0),
-        billed_vat_zar: new Decimal(invoice.vat || 0),
-        billed_total_invoice_zar: new Decimal(invoice.totalInclVat || invoice.invoiceTotal || 0),
-
-        // Derived Calculated Telemetry Determinants (Zero Manual Entry)
-        calc_peak_kwh: new Decimal(totals.peakKWh),
-        calc_standard_kwh: new Decimal(totals.standardKWh),
-        calc_off_peak_kwh: new Decimal(totals.offPeakKWh),
-        calc_total_kwh: new Decimal(totals.totalKWh),
-        calc_maximum_demand_kva: new Decimal(totals.maxDemandKVA),
-        calc_reactive_energy_kvarh: totalReactiveKvarh,
-        calc_power_factor: derivedVectorPf,
+        organisation_id: organisationId,
+        calculation_engine_version: calculationEngineVersion,
+        status: outcome.settlementReady ? outcome.payload.status : "REVIEW_REQUIRED",
       };
-
-      reconciliationPayload = DeterministicReconciliationEngine.reconcile(reconInput, tolerance);
 
       const energyDiff = new Decimal(totals.totalKWh).minus(invoice.totalKWh || 0);
       if (!energyDiff.isZero()) {
@@ -554,7 +450,7 @@ export class AutomaticProcessingPipeline {
       organisation_id: organisationId,
       created_at: timestamp,
       completed_at: new Date().toISOString(),
-      reconciliation_status: "COMPLETED",
+      reconciliation_status: outcome.settlementReady ? "COMPLETED" : "REVIEW_REQUIRED",
       invoice: {
         invoice_id: invoiceId,
         invoice_number: invoiceId,
@@ -576,20 +472,20 @@ export class AutomaticProcessingPipeline {
         ingested_at: timestamp,
         interval_count: totalIntervals,
         interval_length_minutes: 30,
-        coverage_percentage: 100.0,
+        coverage_percentage: outcome.measuredCoveragePct ?? 0,
       },
       billing_period: {
         start_date: bStart,
         end_date: bEnd,
         duration_days: Math.max(1, Math.round((Date.parse(bEnd) - Date.parse(bStart)) / 86_400_000 + 1)),
-        season: "HIGH_SEASON",
+        season: reconciliationPayload.pricing?.season === "high" ? "HIGH_SEASON" : "LOW_SEASON",
         timezone: "Africa/Johannesburg",
       },
       tariff_version: {
         tariff_id: tariffVerId,
-        tariff_code: tariffVersion.header.tariff_code,
-        tariff_version: tariffVersion.header.version,
-        effective_from: tariffVersion.header.effective_date,
+        tariff_code: reconciliationPayload.pricing?.tariff_code ?? tariffVerId,
+        tariff_version: reconciliationPayload.pricing?.tariff_version ?? tariffVerId,
+        effective_from: outcome.tariffEffectiveFrom ?? bStart,
       },
       calculation_version: {
         calculation_engine_version: calculationEngineVersion,
@@ -638,9 +534,8 @@ export class AutomaticProcessingPipeline {
     return {
       jobId,
       reconciliationId: reconciliationPayload.run_id,
-      status: exceptions.length > 0 ? "COMPLETED_WITH_EXCEPTIONS" : "COMPLETED",
-      message:
-        "Automated reconciliation successfully executed, saved, and broadcasted to dashboard.",
+      status: !outcome.settlementReady ? "REVIEW_REQUIRED" : exceptions.length > 0 ? "COMPLETED_WITH_EXCEPTIONS" : "COMPLETED",
+      message: outcome.message,
       invoiceId,
       meterId,
       billingPeriod: { start: bStart, end: bEnd },

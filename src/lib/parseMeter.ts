@@ -9,6 +9,11 @@ export interface Measurement {
   pf: number;
   tou: TouPeriod;
   intervalMinutes?: number;
+  meterId?: string;
+  datasetId?: string;
+  datasetName?: string;
+  timestampAlignment?: "start" | "end";
+  accountNumber?: string;
   estimated?: boolean;
   outage?: boolean;
 }

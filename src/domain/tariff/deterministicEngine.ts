@@ -196,6 +196,10 @@ export class DeterministicEngine {
 
       if (comp.season === "all" || !comp.season) {
         shouldApply = true;
+      } else if (input.seasonal_energy_kwh) {
+        const measured = input.seasonal_energy_kwh[comp.season];
+        appliedQty = measured?.[compPeriod === "peak" || compPeriod === "standard" || compPeriod === "off_peak" ? compPeriod : "total"] ?? new Decimal(0);
+        shouldApply = appliedQty.gt(0);
       } else if (comp.season === "high") {
         if (highDays > 0) {
           shouldApply = true;

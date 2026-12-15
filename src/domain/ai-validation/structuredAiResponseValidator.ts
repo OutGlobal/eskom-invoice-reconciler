@@ -97,7 +97,7 @@ export class StructuredAiResponseValidator {
     const result = StructuredAiDocumentValidationSchema.safeParse(parsed);
 
     if (!result.success) {
-      const errorMessages = result.error.errors.map(
+      const errorMessages = result.error.issues.map(
         (e) => `Field '${e.path.join(".")}': ${e.message}`,
       );
       return {

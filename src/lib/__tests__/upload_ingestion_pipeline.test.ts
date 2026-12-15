@@ -102,9 +102,12 @@ describe("Stage 5 — File Upload System & Ingestion Pipeline Suite", () => {
   });
 
   it("Scenario 3: PDF Invoice Ingestion populates metadata, determinants, and completes as PROCESSED", async () => {
-    const pdfContent =
-      "%PDF-1.7 Eskom Megaflex Invoice Sample Account 7856504676 Total ZAR 1542000.50\n%%EOF";
-    const bytes = new TextEncoder().encode(pdfContent);
+    const bytes = makeInvoicePdf({
+      account: "7856504676",
+      start: "2026-03-01",
+      end: "2026-03-31",
+      total: "1,542,000.50",
+    });
     const file = new File([bytes], "Impala_March_2026.pdf", { type: "application/pdf" });
 
     const result = await SecureIngestionGateway.processUpload(
@@ -125,6 +128,16 @@ describe("Stage 5 — File Upload System & Ingestion Pipeline Suite", () => {
     expect(result.uploadRecord?.recordCount).toBeGreaterThan(0);
     expect(result.extractedInvoice).toBeDefined();
     expect(result.extractedInvoice?.accountNumber).toBe("7856504676");
+  });
+
+  it("does not mark a PDF with unverified page coverage as fully processed", async () => {
+    const bytes = new TextEncoder().encode(
+      "%PDF-1.7 Eskom Megaflex Invoice Sample Account 7856504676 Total ZAR 1542000.50\n%%EOF",
+    );
+    const file = new File([bytes], "invalid-invoice.pdf", { type: "application/pdf" });
+    const result = await SecureIngestionGateway.processUpload(file, file.name, TENANT_ALPHA, "user-admin");
+    expect(result.uploadRecord?.processingStatus).not.toBe("PROCESSED");
+    expect(result.uploadRecord?.validationStatus).not.toBe("VALID");
   });
 
   it("Scenario 4: CSV Interval Data Ingestion populates telemetry row counts and completes as PROCESSED", async () => {

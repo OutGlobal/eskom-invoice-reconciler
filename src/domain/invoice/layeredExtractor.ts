@@ -22,6 +22,7 @@ export interface RawInputDocument {
   sha256Hash: string;
   isScanned?: boolean;
   ocrConfidence?: number;
+  pageConfidences?: number[];
 }
 
 export class LayeredExtractor {
@@ -78,7 +79,7 @@ export class LayeredExtractor {
             }
 
             // Confidence scoring based on source document type and pattern strength
-            let confidence = input.isScanned ? input.ocrConfidence || 0.75 : 0.95;
+            let confidence = input.pageConfidences?.[pageIdx] ?? (input.isScanned ? input.ocrConfidence ?? 0.75 : 0.95);
             if (
               pattern.source.includes("account|acc") ||
               pattern.source.includes("invoice\\s*no")
@@ -221,7 +222,7 @@ export class LayeredExtractor {
     const maximum_demand = extractRegexField<number>(
       "maximum_demand",
       [
-        /(?:^|\n)\s*(?:actual\s*)?(?:max(?:imum)?\s*demand|peak\s*demand|kva\s*recorded)[\s:]*([0-9]+(?:\.[0-9]+)?)\s*(?:kva|kw)?/i,
+        /(?:^|\n)\s*(?:actual\s*)?(?:(?:billed\s+)?max(?:imum)?\s*demand|peak\s*demand|kva\s*recorded|demand\s+reading(?:\s*-\s*kw\/kva)?)[\s:]*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)(?![\d.,])\s*(?:kva|kw)?/i,
       ],
       "kVA",
       "number",
@@ -230,35 +231,35 @@ export class LayeredExtractor {
     // Energy Determinants
     const active_energy = extractRegexField<number>(
       "active_energy",
-      [/(?:active\s*energy|total\s*active\s*kwh|kwh\s*total)[\s:]*([0-9]+(?:\.[0-9]+)?)/i],
+      [/(?:active\s*energy|total\s*active\s*kwh|kwh\s*total)[\s:]*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)(?![\d.,])/i],
       "kWh",
       "number",
     );
 
     const peak_kwh = extractRegexField<number>(
       "peak_kwh",
-      [/(?:peak\s*(?:energy|kwh)|high\s*season\s*peak)[\s:]*([0-9]+(?:\.[0-9]+)?)/i],
+      [/(?:peak\s*(?:energy|kwh)|high\s*season\s*peak)[\s:]*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)(?![\d.,])/i],
       "kWh",
       "number",
     );
 
     const standard_kwh = extractRegexField<number>(
       "standard_kwh",
-      [/(?:standard\s*(?:energy|kwh)|high\s*season\s*standard)[\s:]*([0-9]+(?:\.[0-9]+)?)/i],
+      [/(?:standard\s*(?:energy|kwh)|high\s*season\s*standard)[\s:]*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)(?![\d.,])/i],
       "kWh",
       "number",
     );
 
     const off_peak_kwh = extractRegexField<number>(
       "off_peak_kwh",
-      [/(?:off\s*[- ]?\s*peak\s*(?:energy|kwh))[\s:]*([0-9]+(?:\.[0-9]+)?)/i],
+      [/(?:off\s*[- ]?\s*peak\s*(?:energy|kwh))[\s:]*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)(?![\d.,])/i],
       "kWh",
       "number",
     );
 
     const total_kwh = extractRegexField<number>(
       "total_kwh",
-      [/(?:total\s*(?:energy|kwh)|kwh\s*consumed)[\s:]*([0-9]+(?:\.[0-9]+)?)/i],
+      [/(?:total\s*(?:energy|kwh)|kwh\s*consumed)[\s:]*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)(?![\d.,])/i],
       "kWh",
       "number",
     );
@@ -347,8 +348,9 @@ export class LayeredExtractor {
     const total_invoice_amount = extractRegexField<number>(
       "total_invoice_amount",
       [
-        /\b(?:total\s*(?:invoice\s*)?(?:amount|due|payable|incl\s*vat|zar)|total\s*invoice|amount\s*due)[\s:]*(?:ZAR|R)?\s*([0-9]+(?:\.[0-9]+)?)/i,
-        /\btotal[\s:]*(?:ZAR|R)\s*([0-9]+(?:\.[0-9]+)?)/i,
+        /\b(?:total\s*(?:invoice\s*)?(?:amount|due|payable|incl\s*vat|zar)|total\s*invoice|amount\s*due)[\s:]*(?:ZAR|R)?\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)(?![\d.,])/i,
+        /\btotal[\s:]*(?:ZAR|R)\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)(?![\d.,])/i,
+        /(?:^|\n)[ \t]*total\s+charges[ \t:]*(?:ZAR|R)\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)(?![\d.,])/i,
       ],
       "ZAR",
       "number",

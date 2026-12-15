@@ -322,7 +322,8 @@ export class SecureIngestionGateway {
           processingStatus: "FAILED",
           processingCompletion: new Date().toISOString(),
           extractionStatus: "FAILED",
-          ocrStatus: pdfInspection?.isOcrLikelyRequired ? "FAILED" : "NOT_REQUIRED",
+          // A rejected file never reaches PDF inspection or OCR.
+          ocrStatus: "NOT_REQUIRED",
           validationStatus: "INVALID",
           errorStatus: "FATAL",
           errorMessage: secResult.rejectionReason || "File security validation failed",
@@ -784,8 +785,8 @@ export class SecureIngestionGateway {
         invoice_number: extractRes.extractedFields?.invoiceNumber || null,
         raw_text: extractRes.rawTextPreview,
         confidence_score: extractRes.confidenceScore,
-        parser_type: extractRes.ambiguityReasons.some((reason) =>
-          reason.startsWith("AI visual extraction: verify"),
+        parser_type: extractRes.ambiguityReasons.some((reason: unknown) =>
+          typeof reason === "string" && reason.startsWith("AI visual extraction: verify"),
         )
           ? "ai_fallback"
           : mimeResult.isScannedPdf

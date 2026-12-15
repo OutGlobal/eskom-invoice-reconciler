@@ -1,3 +1,7 @@
+import { hasVerifiableMeter } from "@/domain/reconciliation/workspaceMeterRows";
+import { LocalWorkspaceStore } from "@/lib/localWorkspaceStore";
+import { refreshWorkspaceReconciliation, useWorkspaceReconciliation } from "@/domain/reconciliation/useWorkspaceReconciliation";
+import { useBootstrapMeter } from "@/components/dashboard/parts";
 import React, { useState, useEffect, useMemo } from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import { Panel, NUM } from "@/components/dashboard/parts";
@@ -41,8 +45,44 @@ export const Route = createFileRoute("/reconciliation")({
 
 function ReconciliationPage() {
   const activeInvoice = useApp((s) => s.invoice);
-  const meterRows = useApp((s) => s.rows);
-  const [payload, setPayload] = useState<AuthoritativeReconciliationPayload | null>(null);
+  useBootstrapMeter();
+  const outcome = useWorkspaceReconciliation();
+  const { payload } = outcome;
+  const rawRows = useApp((s) => s.rows);
+  const [chosenDataset, setChosenDataset] = useState("");
+  const [verifiedMeter, setVerifiedMeter] = useState("");
+  const [meterTimestampAlignment, setMeterTimestampAlignment] = useState<"" | "start" | "end">("");
+  const unlabelledDatasets = useMemo(() => [...new Map(rawRows
+    .filter((row) => row.datasetId && !hasVerifiableMeter(row.meterId))
+    .map((row) => [row.datasetId!, row.datasetName || "Unlabelled meter export"])).entries()], [rawRows]);
+  const confirmMeterDataset = async () => {
+    const meter = verifiedMeter.trim() || activeInvoice?.meterNumber || "";
+    if (!activeInvoice || !meterTimestampAlignment || !hasVerifiableMeter(meter) || !unlabelledDatasets.some(([id]) => id === chosenDataset)) return;
+    const linked = { ...activeInvoice, meterNumber: meter, confirmedMeterDatasetId: chosenDataset, confirmedMeterDatasetAlignment: meterTimestampAlignment };
+    useApp.getState().setInvoice(linked);
+    await LocalWorkspaceStore.saveDataset(linked, useApp.getState().rows);
+    setChosenDataset("");
+    setVerifiedMeter("");
+    setMeterTimestampAlignment("");
+  };
+  const meterAssignment = activeInvoice && unlabelledDatasets.length > 0 ? (
+    <form className="space-y-2 rounded border border-border p-3 text-sm" onSubmit={(event) => { event.preventDefault(); void confirmMeterDataset(); }}>
+      <p>Link an unlabelled meter export only after verifying it belongs to the active invoice.</p>
+      <label className="mr-2">Meter export <select className="rounded border bg-background p-1" required value={chosenDataset} onChange={(event) => setChosenDataset(event.target.value)}>
+        <option value="">Select export</option>
+        {unlabelledDatasets.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+      </select></label>
+      <label className="mr-2">Verified meter ID <input className="rounded border bg-background p-1" required={!activeInvoice.meterNumber} value={verifiedMeter} placeholder={activeInvoice.meterNumber || "Enter the meter ID"} onChange={(event) => setVerifiedMeter(event.target.value)} /></label>
+      <label className="mr-2">Timestamp marks <select className="rounded border bg-background p-1" required value={meterTimestampAlignment} onChange={(event) => setMeterTimestampAlignment(event.target.value as "" | "start" | "end")}>
+        <option value="">Select timestamp convention</option>
+        <option value="start">Start of reading interval</option>
+        <option value="end">End of reading interval</option>
+      </select></label>
+      <button type="submit" disabled={!meterTimestampAlignment || !chosenDataset || !(verifiedMeter.trim() || activeInvoice.meterNumber)} className="rounded border px-2 py-1 disabled:opacity-50">Confirm meter match</button>
+      {activeInvoice.confirmedMeterDatasetId && <span className="ml-2">Meter export linked</span>}
+    </form>
+  ) : null;
+
   const [selectedDeterminant, setSelectedDeterminant] = useState<DeterminantComparisonItem | null>(
     null,
   );
@@ -54,20 +94,6 @@ function ReconciliationPage() {
   const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<
     "enera" | "statutory" | "matrix" | "anomalies" | "evidence"
   >("enera");
-
-  const runReconciliation = () => {
-    const outcome = runAutomaticReconciliation(activeInvoice, meterRows, DEFAULT_TOLERANCE_CONFIG);
-    setPayload(outcome.payload);
-  };
-
-  useEffect(() => {
-    runReconciliation();
-    import("@/domain/tariff/tariffStorageService").then(({ TariffStorageService }) =>
-      TariffStorageService.hydrateFromLocal().then((n) => {
-        if (n > 0) runReconciliation();
-      }),
-    );
-  }, [activeInvoice, meterRows]);
 
   const openExplainer = (item: DeterminantComparisonItem) => {
     setSelectedDeterminant(item);
@@ -97,10 +123,11 @@ function ReconciliationPage() {
     return (
       <div className="space-y-6">
         <InvoiceSelector />
+        {meterAssignment}
         <EmptyState
           icon={Scale}
           title="No reconciliation has been completed."
-          description="Upload an invoice, interval meter data, and the applicable tariff document to begin reconciliation."
+          description={outcome.message}
           badge="Awaiting Settlement Analysis"
           primaryAction={{
             label: "Upload Energy Data",
@@ -116,6 +143,7 @@ function ReconciliationPage() {
     <div className="space-y-6">
       {/* Uploaded billing period selector */}
       <InvoiceSelector />
+      {meterAssignment}
 
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border pb-4">
@@ -140,13 +168,15 @@ function ReconciliationPage() {
             {activeInvoice?.invoiceNumber || activeInvoice?.invoiceNo || "Current Period"})
           </div>
           <button
-            onClick={runReconciliation}
+            onClick={refreshWorkspaceReconciliation}
             className="flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-primary text-primary-foreground rounded hover:opacity-90 transition-opacity"
           >
             <RefreshCw className="h-3.5 w-3.5" /> Re-Run
           </button>
         </div>
       </div>
+
+      {!outcome.settlementReady && <p role="status" className="rounded border border-amber-400 p-3 text-sm">{outcome.message}</p>}
 
       {/* Workspace Hub Navigation Tabs */}
       <div className="flex border-b border-border gap-2 overflow-x-auto">
@@ -226,9 +256,9 @@ function ReconciliationPage() {
         </button>
       </div>
 
-      {activeWorkspaceTab === "enera" && <EneraReconciliationView payload={payload} />}
+      {activeWorkspaceTab === "enera" && <EneraReconciliationView payload={payload} meterRows={outcome.rows ?? []} />}
 
-      {activeWorkspaceTab === "statutory" && <StatutoryReconciliationWorkbench />}
+      {activeWorkspaceTab === "statutory" && <StatutoryReconciliationWorkbench outcome={outcome} />}
 
       {activeWorkspaceTab === "matrix" && (
         <>
@@ -542,7 +572,7 @@ function ReconciliationPage() {
           determinant={lineageDeterminant}
           payload={payload}
           invoice={activeInvoice}
-          meterRows={meterRows}
+          meterRows={outcome.rows ?? []}
         />
       )}
     </div>
